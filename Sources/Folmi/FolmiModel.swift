@@ -225,7 +225,7 @@ final class FolmiModel {
     var projectSearchResult: ProjectSearchResult?
     var projectSearching = false
     var appearance: FolmiAppearance = .system { didSet { applyEditorPresentation(); scheduleSave() } }
-    var theme: FolmiTheme = .standard { didSet { ThemePalette.current = theme.palette; applyEditorPresentation(); redrawAppKitViews(); scheduleSave() } }
+    var theme: FolmiTheme = .standard { didSet { ThemePalette.current = theme.palette; ThemePalette.diffWash = theme.style.diffWash; applyEditorPresentation(); redrawAppKitViews(); scheduleSave() } }
     var glassSurfaces = true { didSet { editors.values.forEach { $0.glassSurfaces = glassSurfaces }; scheduleSave() } }
     var editorLineBlame = true { didSet { editors.values.forEach { $0.showsLineBlame = editorLineBlame }; scheduleSave() } }
     /// Line authors per open file, valid while HEAD stays the commit they were read at.
@@ -427,6 +427,7 @@ final class FolmiModel {
             ThemePalette.current = theme.palette
             glassSurfaces = preferences.glassSurfaces
             editorLineBlame = preferences.editorLineBlame
+            ThemePalette.diffWash = theme.style.diffWash
             markdownDiffRendered = preferences.markdownDiffRendered
             diffLayout = preferences.diffLayout ?? (preferences.unifiedDiff ? .unified : .sideBySide)
             foldWhitespace = preferences.foldWhitespace

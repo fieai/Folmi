@@ -378,6 +378,8 @@ struct SideBySideFile: View {
     @Environment(\.folmiTheme) private var theme
     @State private var localCommenting: String?
     @State private var hoveredHunk: String?
+    /// 青柠: hunks folding away while their stage action starts.
+    @State private var leavingHunks: Set<String> = []
     @State private var hoveredAction: DiffActionPreview?
     @State private var openedWhitespace: Set<String> = []
     @Environment(\.foldWhitespaceHunks) private var foldWhitespace
@@ -485,6 +487,7 @@ struct SideBySideFile: View {
                             Color.clear.onGeometryChange(for: CGRect.self) { $0.frame(in: .named(ReviewViewport.space)) } action: { onCurrentFrame($0) }
                         }
                     }
+                    .modifier(HunkSignalRing(current: currentHunkID == section.hunk.id, leaving: leavingHunks.contains(section.hunk.id)))
                 }
                 if !display.rowsLimited {
                     contextGap(DiffContextGap(after: display.sections.last?.rows.last, before: nil), id: "end")
@@ -503,6 +506,13 @@ struct SideBySideFile: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             Divider().padding(.bottom, 14)
+        }
+        .onChange(of: diff.fingerprint) { leavingHunks = [] }
+        .task(id: leavingHunks) {
+            // The apply changed nothing within a couple of seconds (refused or failed): bring the hunk back.
+            guard !leavingHunks.isEmpty else { return }
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            withMotion(Motion.layout) { leavingHunks = [] }
         }
     }
 
@@ -645,7 +655,7 @@ struct SideBySideFile: View {
                     }.buttonStyle(.folmiProminent)
                         .onHover { previewAction(hunk.id, lines: selected, inside: $0) }
                 }
-                Button(diff.area == .working ? "暂存此块" : "取消暂存此块") { onApplyHunk(hunk, diff) }
+                Button(diff.area == .working ? "暂存此块" : "取消暂存此块") { applyHunk(hunk) }
                     .onHover { previewAction(hunk.id, lines: [], inside: $0) }
             }
             .disabled(busy || !partialAllowed)
@@ -675,9 +685,56 @@ struct SideBySideFile: View {
         }
     }
 
+    /// 青柠 folds the hunk away first, then stages it, so the siblings slide up as it goes. A new diff clears the fold;
+    /// if the apply changed nothing (refused, failed), `leavingHunks`' task brings the hunk back.
+    private func applyHunk(_ hunk: DiffHunk) {
+        guard theme.style.focusRing, !Motion.systemReducesMotion else { onApplyHunk(hunk, diff); return }
+        withMotion(.spring(duration: 0.36, bounce: 0)) { _ = leavingHunks.insert(hunk.id) }
+        let diff = diff, apply = onApplyHunk
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(300))
+            apply(hunk, diff)
+        }
+    }
+
     private func previewAction(_ hunk: String, lines: Set<Int>, inside: Bool) {
         if inside { hoveredAction = DiffActionPreview(hunkID: hunk, lineIDs: lines) }
         else if hoveredAction?.hunkID == hunk { hoveredAction = nil }
     }
 
+}
+
+/// 青柠: a lime ring with a soft bloom around the hunk under the pointer and the current one, and the hunk folding
+/// away while its stage action starts. Other themes pass the hunk through unchanged.
+private struct HunkSignalRing: ViewModifier {
+    let current: Bool
+    let leaving: Bool
+    @Environment(\.folmiTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovered = false
+
+    func body(content: Content) -> some View {
+        if theme.style.focusRing, let signal = theme.definition.colors(dark: colorScheme == .dark).signal {
+            let lit = (hovered || current) && !leaving
+            let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+            content
+                .overlay {
+                    shape.inset(by: 1).strokeBorder(signal.color, lineWidth: 2)
+                        .shadow(color: signal.color.opacity(colorScheme == .dark ? 0.4 : 0.55), radius: 8)
+                        .opacity(lit ? 1 : 0)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+                .animation(Motion.resolved(.easeOut(duration: 0.18), reduceMotion: reduceMotion), value: lit)
+                .onHover { hovered = $0 }
+                .opacity(leaving ? 0 : 1)
+                .scaleEffect(leaving ? 0.98 : 1, anchor: .top)
+                .frame(height: leaving ? 0 : nil, alignment: .top)
+                // Clip only while folding; otherwise leave room for the bloom.
+                .clipShape(Rectangle().inset(by: leaving ? 0 : -24))
+        } else {
+            content
+        }
+    }
 }

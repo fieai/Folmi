@@ -71,6 +71,7 @@ private struct StandardProminentButtonStyle: ButtonStyle {
         private var colors: ThemeColors { theme.definition.colors(dark: colorScheme == .dark) }
         private var small: Bool { controlSize == .small || controlSize == .mini }
         private var clay: Bool { theme.style.prominent == .clay }
+        private var pill: Bool { theme.style.prominent == .pill }
         private var hard: CGFloat { if case let .hard(offset) = theme.style.shadow { return offset } else { return 0 } }
         /// The clay edge: a darker band under the face that the button sinks onto while pressed.
         private var lip: CGFloat { clay && enabled ? (small ? 2 : 3) : 0 }
@@ -91,8 +92,12 @@ private struct StandardProminentButtonStyle: ButtonStyle {
             label
                 .themedFont(.system(size: small ? 11.5 : 12.5, weight: .semibold), points: small ? 11.5 : 12.5)
                 .foregroundStyle(text)
-                .padding(.horizontal, small ? 9 : (clay ? 14 : 12)).padding(.vertical, small ? 3 : 5)
-                .background { shape.fill(face) }
+                .padding(.horizontal, small ? (pill ? 11 : 9) : (clay || pill ? 14 : 12)).padding(.vertical, small ? 3 : 5)
+                .background {
+                    // The ink pill sits one level up on a small contact shadow that tightens while pressed.
+                    shape.fill(face)
+                        .shadow(color: .black.opacity(pill && enabled ? (pressed ? 0.12 : 0.2) : 0), radius: pressed ? 0.5 : 1.5, y: pressed ? 0.5 : 1)
+                }
                 // Only the square pixel theme has a hard shadow, so its edge is an inset rectangle.
                 .overlay { if hard > 0 { Rectangle().strokeBorder(colors.border.color, lineWidth: theme.style.borderWidth) } }
                 .background { edge(shape) }
@@ -325,9 +330,59 @@ struct ThemedDefaultButtonStyle: PrimitiveButtonStyle {
                 Button(configuration).buttonStyle(PixelKeyButtonStyle())
             } else if theme == .terrazzo {
                 Button(configuration).buttonStyle(TerrazzoButtonStyle())
+            } else if theme.style.glassControls {
+                Button(configuration).buttonStyle(GlassPillButtonStyle())
             } else {
                 Button(configuration).buttonStyle(.automatic).pointerCursor()
             }
+        }
+    }
+}
+
+/// A secondary 青柠 control: clear glass in a capsule, a lit top edge over a slightly darker bottom lip, and a small
+/// contact shadow. It brightens on hover and presses in; the ink pill stays the only filled button.
+struct GlassPillButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        GlassPill(label: configuration.label, pressed: configuration.isPressed, destructive: configuration.role == .destructive)
+    }
+
+    private struct GlassPill<Label: View>: View {
+        let label: Label
+        let pressed: Bool
+        let destructive: Bool
+        @Environment(\.folmiTheme) private var theme
+        @Environment(\.colorScheme) private var colorScheme
+        @Environment(\.isEnabled) private var enabled
+        @Environment(\.controlSize) private var controlSize
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @State private var hovered = false
+
+        var body: some View {
+            let colors = theme.definition.colors(dark: colorScheme == .dark)
+            let dark = colorScheme == .dark
+            let small = controlSize == .small || controlSize == .mini
+            let glass = Color.white.opacity(dark ? (hovered && enabled ? 0.12 : 0.07) : (hovered && enabled ? 0.8 : 0.55))
+            label
+                .themedFont(.system(size: small ? 11.5 : 12.5, weight: .medium), points: small ? 11.5 : 12.5)
+                .foregroundStyle((enabled ? (destructive ? colors.removed : colors.foreground) : colors.tertiaryText).color)
+                .lineLimit(1)
+                .padding(.horizontal, small ? 9 : 12)
+                .frame(minHeight: small ? 20 : 24)
+                .background {
+                    Capsule().fill(glass)
+                        .shadow(color: .black.opacity(enabled ? (dark ? 0.3 : 0.06) : 0), radius: pressed ? 0.5 : 1.5, y: pressed ? 0 : 1)
+                }
+                .overlay {
+                    // Lit top edge, darker bottom lip: the glass reads as a couple of points thick.
+                    Capsule().strokeBorder(LinearGradient(colors: [Color.white.opacity(dark ? 0.14 : 0.95), Color.black.opacity(dark ? 0.3 : 0.08)],
+                                                          startPoint: .top, endPoint: .bottom), lineWidth: 1)
+                }
+                .scaleEffect(pressed && enabled && !reduceMotion ? 0.97 : 1)
+                .dissolve(value: pressed, animation: Motion.press)
+                .dissolve(value: hovered, animation: Motion.hover)
+                .contentShape(Capsule())
+                .onHover { hovered = $0 }
+                .pointerCursor()
         }
     }
 }
@@ -385,6 +440,12 @@ private struct ThemedTextField: ViewModifier {
                 .padding(.horizontal, 7).padding(.vertical, 4)
                 .themedBackground(ThemeColor(token: .card), .control)
                 .themedEditorFrame()
+        } else if theme.style.glassControls {
+            // A recessed capsule: a faint inset wash and a hairline, so it sits flush in the glass.
+            content.textFieldStyle(.plain)
+                .padding(.horizontal, 11).padding(.vertical, 5)
+                .background(ThemeColor(token: .foreground, opacity: 0.035), in: Capsule())
+                .overlay { Capsule().strokeBorder(ThemeColor(token: .border)) }
         } else {
             content.textFieldStyle(.roundedBorder)
         }

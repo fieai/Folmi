@@ -78,6 +78,8 @@ struct ThemeColors: Sendable {
     /// The solid offset shadow under cards and keys when it should differ from the edge (dark 像素: a light edge on a
     /// black shadow, so the step still reads on a dark floor).
     var shadow: ThemeRGB? = nil
+    /// A sparing signal color for what waits on the user: the focus ring around the focused card (青柠).
+    var signal: ThemeRGB? = nil
 
     var hardShadow: ThemeRGB { shadow ?? border }
 
@@ -157,6 +159,8 @@ struct ThemeStyle: Sendable {
         case text
         /// A small dot in the color, then the letter in a quiet tone (石墨).
         case dot
+        /// The dot in the mark fill with a faint ring, so a pale signal color still reads on white (青柠).
+        case halo
     }
     /// The primary button.
     enum Prominent: Sendable {
@@ -166,6 +170,8 @@ struct ThemeStyle: Sendable {
         case clay
         /// A square-cornered accent button (锌莓).
         case sharp
+        /// A matte ink capsule on a small contact shadow (青柠).
+        case pill
     }
 
     var rowRadius: CGFloat
@@ -197,6 +203,14 @@ struct ThemeStyle: Sendable {
     var focusSweep = false
     /// The Folmi mascot keeps the user company in the status bar, the AI tab and the done page (琥珀).
     var companion = false
+    /// The focused card gets a ring in the palette's signal color with a soft bloom, instead of a top line (青柠).
+    var focusRing = false
+    /// Default buttons and text fields as glass capsules instead of the system's push buttons and rounded fields (青柠).
+    var glassControls = false
+    /// The project rail as a dark capsule floating beside the cards, in dark appearance whatever the window uses (青柠).
+    var darkRail = false
+    /// Scales the added/removed washes behind diff rows and changed words; below 1 for a quieter diff (青柠).
+    var diffWash: CGFloat = 1
     /// The floor showing between cards.
     var paneGap: CGFloat = 10
 
@@ -222,6 +236,10 @@ struct ThemeStyle: Sendable {
     /// Graphite: compact corners, a quiet edge and a native segmented switch.
     static let terrazzo = ThemeStyle(rowRadius: 6, controlRadius: 6, cardRadius: 8, borderWidth: 1, shadow: .soft, typeface: .standard,
                                      tabs: .segmented, selection: .solid, marks: .dot, paneGap: 8)
+    /// 青柠: frosted glass, big soft corners, capsule tabs, an ink pill for the primary action and a lime ring on focus.
+    static let lime = ThemeStyle(rowRadius: 10, controlRadius: 12, cardRadius: 20, borderWidth: 1, shadow: .lifted, typeface: .standard,
+                                 tabs: .capsule, marks: .halo, prominent: .pill, rowPadding: 4, focusRing: true,
+                                 glassControls: true, darkRail: true, diffWash: 0.7, paneGap: 12)
 }
 
 struct ThemeDefinition: Sendable {
@@ -254,6 +272,7 @@ struct FolmiTheme: RawRepresentable, Hashable, Codable, Sendable, CaseIterable {
     static let zinc = FolmiTheme(id: ThemeCatalog.zinc.id)
     static let pixel = FolmiTheme(id: ThemeCatalog.pixel.id)
     static let terrazzo = FolmiTheme(id: ThemeCatalog.terrazzo.id)
+    static let lime = FolmiTheme(id: ThemeCatalog.lime.id)
     static var standard: FolmiTheme { FolmiTheme(id: ThemeCatalog.fallback.id) }
     static var allCases: [FolmiTheme] { ThemeCatalog.all.map { FolmiTheme(id: $0.id) } }
 
@@ -321,6 +340,8 @@ struct ThemePalette {
 
     /// The palette of the window's current theme, for AppKit views drawn outside SwiftUI's environment.
     @MainActor static var current = ThemePalette.of(.standard)
+    /// The current theme's `diffWash`, beside `current` for the same AppKit drawing.
+    @MainActor static var diffWash: CGFloat = FolmiTheme.standard.style.diffWash
 
     /// A color that follows the appearance it is drawn in.
     static func pair(_ dark: ThemeRGB, _ light: ThemeRGB) -> NSColor {

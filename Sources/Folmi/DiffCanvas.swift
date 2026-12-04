@@ -348,8 +348,8 @@ final class DiffRowsPainter: NSView {
         let isSelected = changed && canvas.selected.contains(cell.line.id)
         let isPreviewed = changed && (canvas.previewLines.map { $0.isEmpty || $0.contains(cell.line.id) } ?? false)
         if isSelected { ThemePalette.current.accent.withAlphaComponent(0.2).setFill(); rowRect.fill() }
-        else if kind == .addition { ThemePalette.current.added.withAlphaComponent(0.11).setFill(); rowRect.fill() }
-        else if kind == .deletion { ThemePalette.current.removed.withAlphaComponent(0.10).setFill(); rowRect.fill() }
+        else if kind == .addition { ThemePalette.current.added.withAlphaComponent(0.11 * ThemePalette.diffWash).setFill(); rowRect.fill() }
+        else if kind == .deletion { ThemePalette.current.removed.withAlphaComponent(0.10 * ThemePalette.diffWash).setFill(); rowRect.fill() }
         if isPreviewed {
             ThemePalette.current.accent.withAlphaComponent(0.20).setFill(); rowRect.fill()
             ThemePalette.current.accent.withAlphaComponent(0.85).setFill()
@@ -404,7 +404,7 @@ final class DiffRowsPainter: NSView {
         } else {
             let styled = NSMutableAttributedString(string: text as String, attributes: textAttributes)
             let wordColor = kind == .addition ? palette.added : palette.removed
-            for range in wordRanges { styled.addAttribute(.backgroundColor, value: wordColor.withAlphaComponent(0.32), range: range) }
+            for range in wordRanges { styled.addAttribute(.backgroundColor, value: wordColor.withAlphaComponent(0.32 * ThemePalette.diffWash), range: range) }
             if let hit, NSMaxRange(hit) <= styled.length {
                 styled.addAttribute(.backgroundColor, value: palette.accent.withAlphaComponent(0.6), range: hit)
             }

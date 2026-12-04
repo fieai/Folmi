@@ -97,7 +97,7 @@ extension ThemeStyle {
     /// The primary button's outline, for washes and overlays that must match it.
     var prominentShape: AnyShape {
         switch prominent {
-        case .clay: return AnyShape(Capsule())
+        case .clay, .pill: return AnyShape(Capsule())
         case .sharp: return AnyShape(RoundedRectangle(cornerRadius: min(4, controlRadius), style: .continuous))
         case .flat: return AnyShape(RoundedRectangle(cornerRadius: controlRadius, style: .continuous))
         }

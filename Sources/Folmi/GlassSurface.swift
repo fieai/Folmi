@@ -140,7 +140,11 @@ struct FolmiCardShape: ViewModifier {
             .overlay {
                 ZStack {
                     shape.strokeBorder(.themed(.border), lineWidth: min(1, style.borderWidth))
-                    if focused {
+                    if focused, style.focusRing, let signal = theme.definition.colors(dark: dark).signal {
+                        // 青柠: a ring just outside the edge with a soft bloom, the only emissive layer.
+                        shape.inset(by: -2.5).stroke(signal.color, lineWidth: 2)
+                            .shadow(color: signal.color.opacity(dark ? 0.45 : 0.6), radius: 8)
+                    } else if focused {
                         // Focus belongs to the header; the reading surface keeps a quiet boundary.
                         FocusLine(sweep: style.focusSweep && !reduceMotion, style: .themed(.accent, opacity: style.focusLineOpacity))
                             .frame(height: style.focusLineWidth).frame(maxHeight: .infinity, alignment: .top)
@@ -168,8 +172,15 @@ struct FolmiCardShape: ViewModifier {
                 case let .hard(offset):
                     shape.fill(theme.definition.colors(dark: dark).hardShadow.color).offset(x: offset, y: offset)
                 case .lifted:
-                    shape.fill(Color.theme(theme, \.card))
-                        .shadow(color: .black.opacity(dark ? 0.55 : 0.12), radius: 16, y: 8)
+                    if style.focusRing {
+                        // 青柠: a close contact shadow under a wide, faint one, like a card resting on glass.
+                        shape.fill(Color.theme(theme, \.card))
+                            .shadow(color: .black.opacity(dark ? 0.3 : 0.04), radius: 1, y: 1)
+                            .shadow(color: .black.opacity(dark ? 0.35 : 0.07), radius: 12, y: 6)
+                    } else {
+                        shape.fill(Color.theme(theme, \.card))
+                            .shadow(color: .black.opacity(dark ? 0.55 : 0.12), radius: 16, y: 8)
+                    }
                 case .soft:
                     if theme == .terrazzo {
                         shape.fill(Color.theme(theme, \.card))

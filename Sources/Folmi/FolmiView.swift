@@ -325,7 +325,7 @@ private struct FolmiMain: View {
 
     private func workspace(width: CGFloat) -> some View {
         let graphite = model.theme == .terrazzo
-        let inset = graphite ? model.theme.style.paneGap : 0
+        let inset = graphite || model.theme.style.darkRail ? model.theme.style.paneGap : 0
         let expandedByDefault = graphite && width >= 1180
         let expansion = Binding(get: { projectNamesExpanded ?? expandedByDefault }, set: { projectNamesExpanded = $0 })
         return HStack(spacing: 0) {
@@ -376,6 +376,7 @@ struct ProjectRail: View {
     var body: some View {
         Group {
             if model.theme == .terrazzo { controls.modifier(FolmiCardShape(focused: false)) }
+            else if model.theme.style.darkRail { darkCapsule }
             else { controls.folmiSurface(.rail) }
         }
         .confirmationDialog("从项目列表移除「\(removing?.name ?? "")」？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
@@ -397,6 +398,18 @@ struct ProjectRail: View {
         } message: { _ in
             Text("只使用第一个字符。按 ⌃⌘空格打开系统表情面板。")
         }
+    }
+
+    /// 青柠: the rail floats as a dark capsule beside the cards, its content drawn in the dark variant.
+    private var darkCapsule: some View {
+        let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
+        return controls
+            .environment(\.colorScheme, .dark)
+            .background {
+                shape.fill(Color(.sRGB, red: 28 / 255, green: 30 / 255, blue: 34 / 255, opacity: colorScheme == .dark ? 0.96 : 0.92))
+                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.4 : 0.18), radius: 14, y: 6)
+            }
+            .overlay { shape.strokeBorder(Color.white.opacity(0.08), lineWidth: 1).allowsHitTesting(false) }
     }
 
     private var controls: some View {

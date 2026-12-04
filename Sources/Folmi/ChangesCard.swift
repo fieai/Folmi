@@ -1021,6 +1021,15 @@ struct StatusBadge: View {
                             .foregroundStyle(ThemeColor(token: token == .onAccent ? .onAccent : .tertiaryText))
                     }
                     .frame(minHeight: size)
+                case .halo:
+                    HStack(spacing: 4) {
+                        Circle().fill(theme.definition.colors(dark: colorScheme == .dark).markFill(token).color)
+                            .overlay { Circle().strokeBorder(.themed(.foreground, opacity: 0.16), lineWidth: 0.75) }
+                            .frame(width: 7, height: 7)
+                        Text(letter).themedFont(.system(size: size * 0.625, weight: .medium), points: size * 0.625)
+                            .foregroundStyle(ThemeColor(token: token == .onAccent ? .onAccent : .tertiaryText))
+                    }
+                    .frame(minHeight: size)
                 }
             }
         }

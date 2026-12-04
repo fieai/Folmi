@@ -3,7 +3,7 @@ import SwiftUI
 /// Every theme the app offers, in menu order. To add a theme, add one `ThemeDefinition` here: menus, persistence,
 /// the editor, the terminal and the Markdown reader all read from this list.
 enum ThemeCatalog {
-    static let all: [ThemeDefinition] = [indigo, zinc, pixel, terrazzo]
+    static let all: [ThemeDefinition] = [indigo, zinc, pixel, terrazzo, lime]
     /// Used for a fresh install and for any saved id that no longer exists.
     static var fallback: ThemeDefinition { all[0] }
     /// Ids from earlier versions (原生 / One / 纸墨), read as the fallback instead of being dropped as unknown.
@@ -98,4 +98,27 @@ enum ThemeCatalog {
             primaryMaterial: ThemeMaterial(top: 0xE6E5E1, bottom: 0xD3D2CD, text: 0x23262A,
                                            speckles: [0x2F9A90, 0xC0718F, 0x5E636A, 0x3E9BAA, 0x8C7A86]),
             progress: [0x74C7BF, 0xA7C79A]))
+
+    /// Cool gray glass with one signal color. Acid lime marks only what waits on the user (modified marks, the focus
+    /// ring) and is never text on light; ink carries the primary action. Additions are a muted sage, deletions a coral.
+    static let lime = ThemeDefinition(
+        id: "lime", title: "青柠", detail: "冷灰磨砂玻璃、大圆角和墨黑药丸按钮；青柠色只标待验收和当前焦点",
+        style: .lime,
+        projectBadges: [0xE4F2C2, 0xD9DEE6, 0xE6D9CF, 0xD6E3EA, 0xDCE8DA, 0xE8DCE4, 0xEDE6C8, 0xDDD9EA],
+        light: ThemeColors(
+            canvas: 0xE6E8EC, card: 0xF9FAFB, header: 0xF3F4F6, editorBackground: 0xFFFFFF, gutter: 0xFFFFFF,
+            border: ThemeRGB(0x14181C, 0.08), foreground: 0x1A1B1F, secondaryText: 0x6B7076, tertiaryText: 0x8B9096,
+            hover: ThemeRGB(0x14181C, 0.04), selectedFill: ThemeRGB(0x14181C, 0.065),
+            accent: 0x1C1D21, onAccent: 0xF7F8FA, added: 0x3F7D52, removed: 0xB8483C, modified: 0x5E7A00,
+            comment: 0x8B9096, keyword: 0x7A4FB8, string: 0x4F7C3A, number: 0xA8602A, type: 0x2F6F86, variable: 0x3A5F8F,
+            selection: 0xE4F5C2, link: 0x2F6F86,
+            backdropGlow: ThemeRGB(0xFFFFFF, 0.55), modifiedMark: 0xD8FC68, signal: 0xD8FC68),
+        dark: ThemeColors(
+            canvas: 0x141518, card: 0x1F2125, header: 0x25272B, editorBackground: 0x1C1E22, gutter: 0x1C1E22,
+            border: ThemeRGB(0xFFFFFF, 0.09), foreground: 0xECEDEF, secondaryText: 0xA3A8AE, tertiaryText: 0x7D8389,
+            hover: ThemeRGB(0xFFFFFF, 0.05), selectedFill: ThemeRGB(0xFFFFFF, 0.09),
+            accent: 0xECEDEF, onAccent: 0x1A1B1F, added: 0x8FC29C, removed: 0xEE8C80, modified: 0xD8FC68,
+            comment: 0x7D8389, keyword: 0xC4A6F0, string: 0xA8D19A, number: 0xE6AE78, type: 0x86C6DA, variable: 0xD9DCE0,
+            selection: 0x3A4520, link: 0xC9EE6E,
+            signal: 0xD8FC68))
 }

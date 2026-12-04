@@ -33,7 +33,7 @@ final class ThemeTests: XCTestCase {
     }
 
     func testCatalogIsTheOnlyListOfThemes() {
-        XCTAssertEqual(FolmiTheme.allCases.map(\.rawValue), ["indigo", "zinc", "pixel", "terrazzo"])
+        XCTAssertEqual(FolmiTheme.allCases.map(\.rawValue), ["indigo", "zinc", "pixel", "terrazzo", "lime"])
         XCTAssertEqual(Set(ThemeCatalog.all.map(\.id)).count, ThemeCatalog.all.count, "ids are unique")
         for theme in FolmiTheme.allCases {
             XCTAssertEqual(FolmiTheme(rawValue: theme.rawValue), theme)
@@ -50,6 +50,22 @@ final class ThemeTests: XCTestCase {
         XCTAssertEqual(FolmiTheme.terrazzo.selection(dark: false), .tint)
         XCTAssertEqual(FolmiTheme.terrazzo.selection(dark: true), .solid)
         XCTAssertNotNil(FolmiTheme.terrazzo.definition.dark.primaryMaterial)
+    }
+
+    /// 青柠: lime is a fill and a ring only; text that means "modified" stays readable, and the ink pill reads.
+    func testLimeKeepsItsSignalOffText() {
+        let theme = FolmiTheme.lime
+        XCTAssertTrue(theme.style.focusRing)
+        XCTAssertEqual(theme.style.prominent, .pill)
+        XCTAssertGreaterThan(theme.style.cardRadius, FolmiTheme.terrazzo.style.cardRadius)
+        for dark in [false, true] {
+            let colors = theme.definition.colors(dark: dark)
+            XCTAssertEqual(colors.signal?.hex, 0xD8FC68)
+            XCTAssertEqual(colors.markFill(.modified).hex, 0xD8FC68, "modified marks carry the lime in both variants")
+            XCTAssertGreaterThanOrEqual(colors.modified.contrast(with: colors.card), 4.5, "modified text is readable (dark: \(dark))")
+            XCTAssertGreaterThanOrEqual(colors.accent.contrast(with: colors.onAccent), 7, "the ink pill label (dark: \(dark))")
+        }
+        XCTAssertTrue(theme.usesGlass(requested: true), "the window is frosted glass")
     }
 
     @MainActor

@@ -246,7 +246,27 @@ struct PaneTab: View {
             HStack(spacing: 4) {
                 Text(title).italic(italic).lineLimit(1).truncationMode(.middle)
                 if let count, count > 0 {
-                    Text("\(count)").foregroundStyle(.secondary).monospacedDigit().motionContent(count, transition: .numericText())
+                    if let signal {
+                        // 青柠: counts sit in a lime badge, the one place the signal color carries a number.
+                        Text("\(count)").themedFont(.system(size: 10.5, weight: .semibold), points: 10.5).monospacedDigit()
+                            .foregroundStyle(Color(.sRGB, red: 26 / 255, green: 27 / 255, blue: 31 / 255))
+                            .lineLimit(1).fixedSize()
+                            .padding(.horizontal, 5).frame(minWidth: 17, minHeight: 16)
+                            .background(signal.color, in: Capsule())
+                            .motionContent(count, transition: .numericText())
+                            .scaleEffect(bump ? 1.12 : 1)
+                            .onChange(of: count) { old, new in
+                                // A short bounce when the count moves, as one change is taken in.
+                                guard old != new, !reduceMotion else { return }
+                                withMotion(.spring(duration: 0.2, bounce: 0.4)) { bump = true }
+                                Task { @MainActor in
+                                    try? await Task.sleep(for: .milliseconds(200))
+                                    withMotion(.spring(duration: 0.2)) { bump = false }
+                                }
+                            }
+                    } else {
+                        Text("\(count)").foregroundStyle(.secondary).monospacedDigit().motionContent(count, transition: .numericText())
+                    }
                 }
             }
             .themedFont(.system(size: 12, weight: selected ? .medium : .regular), points: 12)
@@ -260,7 +280,7 @@ struct PaneTab: View {
                     .dissolve(value: selected, animation: Motion.state)
             }
             .overlay(alignment: .topTrailing) {
-                Circle().fill(ThemeColor(token: .accent)).frame(width: 5, height: 5)
+                Circle().fill(signal.map { AnyShapeStyle($0.color) } ?? AnyShapeStyle(ThemeColor(token: .accent))).frame(width: 5, height: 5)
                     .opacity(dot ? 1 : 0)
                     .dissolve(value: dot)
                     .padding(3)
@@ -274,8 +294,12 @@ struct PaneTab: View {
         .accessibilityHint(dot ? "有新动态" : "")
     }
     @State private var hovering = false
+    @State private var bump = false
     @Environment(\.folmiTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var underlined: Bool { theme.style.tabs == .underline }
+    private var signal: ThemeRGB? { theme.definition.colors(dark: colorScheme == .dark).signal }
 }
 
 struct PaneIconButton: View {
@@ -283,13 +307,22 @@ struct PaneIconButton: View {
     let help: String
     let action: () -> Void
     @State private var hovering = false
+    @Environment(\.folmiTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
     var body: some View {
         let _ = PerfLog.body("PaneIconButton")
         Button(action: action) {
             Image(systemName: symbol).font(.system(size: Metrics.iconSize, weight: .medium))
                 .motionContent(symbol, transition: .symbolEffect(.replace))
                 .frame(width: Metrics.iconButton, height: Metrics.iconButton)
-                .themedBackground(ThemeColor(token: .hover, opacity: hovering ? 1 : 0), .control)
+                .background {
+                    // 青柠: a soft circular light disc behind the icon; other themes a hover fill in the control corner.
+                    if theme.style.glassControls {
+                        Circle().fill(Color.white.opacity(hovering ? (colorScheme == .dark ? 0.1 : 0.75) : 0))
+                    } else {
+                        Color.clear.themedBackground(ThemeColor(token: .hover, opacity: hovering ? 1 : 0), .control)
+                    }
+                }
                 .contentShape(Rectangle())
                 .dissolve(value: hovering, animation: Motion.hover)
         }
