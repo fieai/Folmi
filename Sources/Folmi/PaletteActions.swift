@@ -180,17 +180,24 @@ extension FolmiModel {
 
 extension FolmiModel {
     /// One letter per changed file for the tree: what the work tree (else the index) did to it.
-    var changeCodes: [String: String] {
-        Dictionary((snapshot?.files ?? []).map { file -> (String, String) in
+    var fileChangeIndicators: (paths: Set<String>, codes: [String: String]) {
+        guard let snapshot else { return ([], [:]) }
+        if let changeIndicators { return changeIndicators }
+        let codes = Dictionary(snapshot.files.map { file -> (String, String) in
             if file.isUntracked { return (file.path, "A") }
             let code = [".", " "].contains(file.worktreeCode) ? file.indexCode : file.worktreeCode
             return (file.path, ["A", "D", "M"].contains(code) ? code : "M")
         }, uniquingKeysWith: { first, _ in first })
+        let indicators = (paths: Set(codes.keys), codes: codes)
+        changeIndicators = indicators
+        return indicators
     }
     var taskCounts: [String: TaskCount] {
         guard let files = markdownIndex?.files else { return [:] }
+        if let taskCountsCache { return taskCountsCache }
         var result: [String: TaskCount] = [:]
         for (path, info) in files { let tasks = info.tasks; if tasks.total > 0 { result[path] = TaskCount(done: tasks.done, total: tasks.total) } }
+        taskCountsCache = result
         return result
     }
 }

@@ -89,7 +89,7 @@ enum SyntaxTokenizer {
         let limit = max(0, maximumUTF16Count)
         // This never materializes the rest of a large file as a UTF-16 array.
         var units = Array(text.utf16.prefix(limit + 1))
-        var isLimited = units.count > limit
+        let isLimited = units.count > limit
         if isLimited { units.removeLast() }
         if let last = units.last, (0xD800...0xDBFF).contains(last) { units.removeLast() }
         if language == .markdown {
@@ -102,8 +102,74 @@ enum SyntaxTokenizer {
                   !isCancelled() else { return nil }
             return SyntaxHighlightResult(tokens: scan.tokens, scannedUTF16Count: scan.scanned, isLimited: isLimited || scan.limited)
         }
+        return scanCode(units, language: language, maximumTokens: maximumTokens, isLimited: isLimited, isCancelled: isCancelled)
+    }
+
+    struct Update: Sendable {
+        let result: SyntaxHighlightResult
+        let changedRange: NSRange
+        let changedTokens: [SyntaxToken]
+    }
+
+    /// Retokenize from a known boundary to the first unchanged line where both scans are between tokens.
+    /// The scanner can cross that line inside a string or comment, in which case it keeps going.
+    static func update(_ text: String, language: SyntaxLanguage, previousText: String, previous: SyntaxHighlightResult,
+                       isCancelled: () -> Bool = { false }) -> Update? {
+        guard !previous.isLimited, language != .markdown, language != .plainText, !language.usesConfigScanner else { return nil }
+        let new = Array(text.utf16.prefix(maximumUTF16Count + 1))
+        guard new.count <= maximumUTF16Count else { return nil }
+        let old = Array(previousText.utf16)
+        var prefix = 0
+        while prefix < min(old.count, new.count), old[prefix] == new[prefix] { prefix += 1 }
+        guard prefix < old.count || prefix < new.count else { return nil }
+        var oldSuffix = old.count, newSuffix = new.count
+        while oldSuffix > prefix, newSuffix > prefix, old[oldSuffix - 1] == new[newSuffix - 1] {
+            oldSuffix -= 1; newSuffix -= 1
+        }
+        let shift = new.count - old.count
+        let tokens = previous.tokens
+        func firstToken(endingAfter offset: Int) -> Int {
+            var low = 0, high = tokens.count
+            while low < high {
+                let middle = (low + high) / 2
+                if NSMaxRange(tokens[middle].range) <= offset { low = middle + 1 } else { high = middle }
+            }
+            return low
+        }
+        func lineBreak(_ unit: UInt16) -> Bool { unit == 10 || unit == 13 }
+        var start = prefix
+        while start > 0, !lineBreak(new[start - 1]) { start -= 1 }
+        let overlap = firstToken(endingAfter: start - 1)
+        if overlap < tokens.count, tokens[overlap].range.location < start {
+            start = tokens[overlap].range.location
+        }
+        guard let scan = scanCode(new, language: language, from: start, maximumTokens: maximumTokens,
+                                  stop: { position in
+            guard position >= newSuffix, position > 0, lineBreak(new[position - 1]) else { return false }
+            let oldPosition = position - shift
+            let next = firstToken(endingAfter: oldPosition)
+            return next == tokens.count || tokens[next].range.location >= oldPosition
+        }, isCancelled: isCancelled), !scan.isLimited else { return nil }
+
+        let end = scan.scannedUTF16Count
+        let preceding = firstToken(endingAfter: start)
+        let following = firstToken(endingAfter: end - shift)
+        guard preceding + scan.tokens.count + tokens.count - following < maximumTokens else { return nil }
+        var result = Array(tokens.prefix(preceding))
+        result.append(contentsOf: scan.tokens)
+        result.append(contentsOf: tokens[following...].map {
+            SyntaxToken(range: NSRange(location: $0.range.location + shift, length: $0.range.length), kind: $0.kind)
+        })
+        return Update(result: SyntaxHighlightResult(tokens: result, scannedUTF16Count: new.count, isLimited: false),
+                      changedRange: NSRange(location: start, length: end - start), changedTokens: scan.tokens)
+    }
+
+    private static func scanCode(_ units: [UInt16], language: SyntaxLanguage, from start: Int = 0,
+                                 maximumTokens: Int, isLimited: Bool = false, stop: (Int) -> Bool = { _ in false },
+                                 isCancelled: () -> Bool) -> SyntaxHighlightResult? {
         var tokens: [SyntaxToken] = []
-        var i = 0
+        var i = start
+        var isLimited = isLimited
         let words = keywordSets[language] ?? []
         let literalWords = literals[language] ?? []
         let types = typeWords[language] ?? []
@@ -134,6 +200,7 @@ enum SyntaxTokenizer {
 
         while i < units.count {
             if i & 0x3FF == 0, isCancelled() { return nil }
+            if stop(i) { break }
             if tokens.count >= max(0, maximumTokens) { isLimited = true; break }
             let start = i
             let unit = units[i]
@@ -255,7 +322,8 @@ enum SyntaxTokenizer {
 @MainActor
 enum SyntaxHighlightApplier {
     /// Attribute-only changes bypass text editing, delegate dirty notifications and the undo stack.
-    static func apply(_ result: SyntaxHighlightResult, to editor: NSTextView, presentation: EditorPresentation? = nil, effectiveDark: Bool = false) {
+    static func apply(_ result: SyntaxHighlightResult, to editor: NSTextView, presentation: EditorPresentation? = nil,
+                      effectiveDark: Bool = false, update: SyntaxTokenizer.Update? = nil, resetPresentation: Bool = true) {
         guard let storage = editor.textStorage, !editor.hasMarkedText() else { return }
         let selectedRanges = editor.selectedRanges
         let undo = editor.undoManager
@@ -264,14 +332,14 @@ enum SyntaxHighlightApplier {
         let palette = presentation.map { EditorPalette(presentation: $0, effectiveDark: effectiveDark) }
         let foreground = palette?.foreground ?? NSColor.textColor
         storage.beginEditing()
-        let all = NSRange(location: 0, length: storage.length)
-        storage.addAttribute(.foregroundColor, value: foreground, range: all)
-        if let presentation {
+        let changed = update?.changedRange ?? NSRange(location: 0, length: storage.length)
+        storage.addAttribute(.foregroundColor, value: foreground, range: changed)
+        if update == nil, resetPresentation, let presentation {
             // Leaving Markdown preview resets every presentation attribute without changing the source.
-            storage.setAttributes([.font: presentation.font(), .foregroundColor: foreground, .paragraphStyle: presentation.paragraphStyle()], range: all)
+            storage.setAttributes([.font: presentation.font(), .foregroundColor: foreground, .paragraphStyle: presentation.paragraphStyle()], range: changed)
         }
         let bold = presentation?.font(weight: .bold) ?? NSFontManager.shared.convert(editor.font ?? .systemFont(ofSize: 13), toHaveTrait: .boldFontMask)
-        for token in result.tokens where token.range.location >= 0 && NSMaxRange(token.range) <= storage.length {
+        for token in update?.changedTokens ?? result.tokens where token.range.location >= 0 && NSMaxRange(token.range) <= storage.length {
             switch token.kind {
             // Bold keeps the monospaced advance, so columns and the fixed line height stay as they are; italic is a
             // slant, since the code font may have no italic face.
@@ -333,11 +401,17 @@ final class EditorSyntaxHighlighter {
     var presentation: EditorPresentation?
     var effectiveDark = false
     private var pending: Task<Void, Never>?
-    private var scanning: Task<SyntaxHighlightResult?, Never>?
+    private struct Scan: Sendable {
+        let result: SyntaxHighlightResult
+        let update: SyntaxTokenizer.Update?
+    }
+    private var scanning: Task<Scan?, Never>?
+    private var applied: (language: SyntaxLanguage, text: String, result: SyntaxHighlightResult)?
     private var revision: UInt64 = 0
 
     func schedule(language: SyntaxLanguage, immediately: Bool = false) {
         cancel()
+        if immediately { applied = nil }
         let expectedRevision = revision
         report(language == .plainText ? "等待刷新" : "等待高亮", revision: expectedRevision)
         pending = Task { [weak self] in
@@ -350,19 +424,35 @@ final class EditorSyntaxHighlighter {
                 do { try await Task.sleep(nanoseconds: 150_000_000) } catch { return }
             }
             guard !Task.isCancelled, self.revision == expectedRevision, let editor = self.editor else { return }
+            let editingSample = PerfLog.editingSample
+            let workStarted = ContinuousClock.now
             let snapshot = editor.string
-            let work = Task.detached(priority: .userInitiated) {
-                Perf.measure("Syntax tokenize") { SyntaxTokenizer.tokenize(snapshot, language: language, isCancelled: { Task.isCancelled }) }
+            let previous = self.applied.flatMap { $0.language == language ? $0 : nil }
+            let work = Task.detached(priority: .userInitiated) { () -> Scan? in
+                Perf.measure("Syntax tokenize") {
+                    if let previous, let update = SyntaxTokenizer.update(snapshot, language: language, previousText: previous.text,
+                                                                          previous: previous.result, isCancelled: { Task.isCancelled }) {
+                        return Scan(result: update.result, update: update)
+                    }
+                    return SyntaxTokenizer.tokenize(snapshot, language: language, isCancelled: { Task.isCancelled }).map {
+                        Scan(result: $0, update: nil)
+                    }
+                }
             }
             self.scanning = work
-            let result = await work.value
+            let scan = await work.value
             guard !Task.isCancelled, self.revision == expectedRevision,
-                  let result, let editor = self.editor, editor.string == snapshot, !editor.hasMarkedText() else { return }
+                  let scan, let editor = self.editor, editor.string == snapshot, !editor.hasMarkedText() else { return }
             Perf.measure("Syntax apply") {
-                SyntaxHighlightApplier.apply(result, to: editor, presentation: self.presentation, effectiveDark: self.effectiveDark)
+                SyntaxHighlightApplier.apply(scan.result, to: editor, presentation: self.presentation, effectiveDark: self.effectiveDark,
+                                             update: scan.update, resetPresentation: previous == nil || language == .markdown)
+            }
+            self.applied = (language, snapshot, scan.result)
+            if let editingSample, editingSample.path == "large.swift", language == .swift {
+                PerfLog.editingFinished("editor.highlight", path: editingSample.path, start: editingSample.start, workStarted: workStarted)
             }
             self.scanning = nil
-            let status = language == .plainText ? "无高亮" : (result.isLimited ? "部分词法高亮 · 有界预览" : "词法高亮")
+            let status = language == .plainText ? "无高亮" : (scan.result.isLimited ? "部分词法高亮 · 有界预览" : "词法高亮")
             self.report(status, revision: expectedRevision)
         }
     }

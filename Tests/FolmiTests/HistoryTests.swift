@@ -35,6 +35,14 @@ final class HistoryTests: XCTestCase {
         XCTAssertNotEqual(rows[0].color, rows[1].color)
     }
 
+    func testGraphPagesPreserveTheSameLanesAndColors() {
+        let commits = [node("m", ["b", "c"]), node("c", ["a"]), node("b", ["a"]), node("a", [])]
+        var layout = CommitGraph.Layout()
+        let first = layout.append(Array(commits.prefix(2)))
+        let second = layout.append(Array(commits.dropFirst(2)))
+        XCTAssertEqual(first + second, CommitGraph.layout(commits))
+    }
+
     func testFreedLaneIsReusedByTheNextTip() {
         // Two unrelated tips: the second starts after the first branch ended, so it reuses lane 0.
         let rows = CommitGraph.layout([node("x", []), node("y", [])])
@@ -86,6 +94,64 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(model.selectedCommitFile, "docs/usage.md")
         model.moveCommitSelection(by: history.firstIndex { $0.id == mainSide.id }!)
         try await eventually { model.commitDetail?.id == mainSide.id && model.commitFileDiff?.file.path == "docs/changes.md" }
+    }
+
+    func testRefLabelsMergeASyncedUpstreamAndKnowLocalBranchesWithSlashes() {
+        let overview = BranchOverview(refs: [
+            .init(ref: "refs/heads/main", kind: .local, branch: "main", commit: "a", upstream: "refs/remotes/origin/main", ahead: 0, behind: 0),
+            .init(ref: "refs/heads/codex/fix", kind: .local, branch: "codex/fix", commit: "a", upstream: "refs/remotes/origin/codex/fix", ahead: 2, behind: 1),
+            .init(ref: "refs/heads/draft", kind: .local, branch: "draft", commit: "a"),
+            .init(ref: "refs/remotes/origin/main", kind: .remote, remote: "origin", branch: "main", commit: "a"),
+            .init(ref: "refs/remotes/origin/codex/fix", kind: .remote, remote: "origin", branch: "codex/fix", commit: "b"),
+            .init(ref: "refs/remotes/origin/other", kind: .remote, remote: "origin", branch: "other", commit: "a"),
+            .init(ref: "refs/tags/v1", kind: .tag, branch: "v1", commit: "a")
+        ], current: "refs/heads/main", focus: [])
+        let labels = HistoryRefLabel.labels(["tag: v1", "origin/other", "origin/main", "origin/HEAD", "HEAD -> main", "codex/fix", "draft"], overview: overview)
+        XCTAssertEqual(labels.map(\.text), ["main", "codex/fix", "draft", "origin/other", "v1"],
+                       "current first; origin/main folds into main; origin/HEAD is left out")
+        XCTAssertEqual(labels[0].syncedRemote, "origin")
+        XCTAssertTrue(labels[0].isCurrent)
+        XCTAssertEqual(labels[1].kind, .local, "a local branch with a slash is not a remote branch")
+        XCTAssertEqual([labels[1].ahead, labels[1].behind], [2, 1])
+        XCTAssertNil(labels[1].syncedRemote)
+        XCTAssertEqual(labels[2].help, "本地分支 draft，还没有推送到远端")
+        XCTAssertEqual(labels[3].kind, .remote)
+        XCTAssertEqual(labels[4].kind, .tag)
+    }
+
+    @MainActor
+    func testBranchListPicksBranchesAndRevealsTheirCommits() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("Folmi-Branches-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        cleanupURLs.append(directory)
+        let demo = try await DemoRepository.create(remoteUpdates: true)
+        cleanupURLs.append(demo.root.deletingLastPathComponent())
+        let model = FolmiModel(store: WorkspaceStore(url: directory.appendingPathComponent("workspace.json")))
+        model.open(demo.root, environment: demo.environment, demo: true)
+        try await eventually { !model.busy && model.snapshot != nil }
+        model.showContent(.history)
+        try await eventually { !model.branchOverview.refs.isEmpty && !model.history.isEmpty && !model.historyLoading }
+        XCTAssertEqual(model.historyMode, .focus)
+        XCTAssertEqual(model.branchOverview.current, "refs/heads/main")
+        XCTAssertEqual(model.branchOverview.focus.first, "refs/heads/main")
+        XCTAssertTrue(model.branchOverview.focus.contains("refs/remotes/demo/main"), "\(model.branchOverview.focus)")
+
+        model.toggleHistoryRef("refs/heads/main")
+        XCTAssertEqual(model.historyMode, .custom)
+        XCTAssertFalse(model.shownHistoryRefs.contains("refs/heads/main"))
+        XCTAssertEqual(model.savedProject(model.repositoryURL!.path)?.historyMode, "custom")
+        XCTAssertFalse(model.savedProject(model.repositoryURL!.path)?.historyRefs.contains("refs/heads/main") ?? true)
+
+        let tag = try XCTUnwrap(model.branchOverview.ref("refs/tags/v0.1"))
+        model.showOnlyHistoryRef("refs/heads/feature/guide")
+        model.revealHistoryRef(tag.ref)
+        try await eventually { model.selectedCommitID == tag.commit && !model.historyLoading }
+        XCTAssertEqual(model.shownHistoryRefs, ["refs/heads/feature/guide", "refs/tags/v0.1"], "revealing a hidden ref adds it")
+
+        model.setHistoryMode(.all)
+        XCTAssertEqual(model.savedProject(model.repositoryURL!.path)?.historyMode, "all")
+        model.setHistoryMode(.custom)
+        XCTAssertEqual(model.shownHistoryRefs, ["refs/heads/feature/guide", "refs/tags/v0.1"], "自选 comes back as it was")
     }
 
     @MainActor

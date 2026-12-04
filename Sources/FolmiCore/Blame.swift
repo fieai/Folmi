@@ -73,41 +73,43 @@ extension GitRepository {
     /// Line authors of the file in HEAD; nil on an unborn branch or when HEAD has no such file.
     /// Throws when Git cannot answer (too slow, not text), so a failure is never shown as a new file.
     public func blame(path: String) async throws -> FileBlame? {
-        let git = try runner()
-        let headResult = try git.run(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], allowFailure: true)
-        guard headResult.status == 0 else { return nil }
-        let head = headResult.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard try git.run(["cat-file", "-e", "\(head):\(path)"], allowFailure: true).status == 0 else { return nil }
-        var arguments = ["blame", "--porcelain"]
-        // Formatting-only commits listed by the project are skipped, as GitHub does.
-        if FileManager.default.fileExists(atPath: git.directory.appendingPathComponent(".git-blame-ignore-revs").path) {
-            arguments += ["--ignore-revs-file", ".git-blame-ignore-revs"]
+        try await read { git in
+            let headResult = try git.run(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], allowFailure: true)
+            guard headResult.status == 0 else { return nil }
+            let head = headResult.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard try git.run(["cat-file", "-e", "\(head):\(path)"], allowFailure: true).status == 0 else { return nil }
+            var arguments = ["blame", "--porcelain"]
+            // Formatting-only commits listed by the project are skipped, as GitHub does.
+            if FileManager.default.fileExists(atPath: git.directory.appendingPathComponent(".git-blame-ignore-revs").path) {
+                arguments += ["--ignore-revs-file", ".git-blame-ignore-revs"]
+            }
+            arguments += [head, "--", path]
+            let result = try git.run(arguments, timeout: 30, stdoutLimit: 64 * 1_024 * 1_024)
+            // The identity new commits get (config or GIT_AUTHOR_EMAIL), so the user's own lines read 你.
+            let ident = try git.run(["var", "GIT_AUTHOR_IDENT"], allowFailure: true).text
+            let email = ident.firstIndex(of: "<").flatMap { open in
+                ident[open...].firstIndex(of: ">").map { String(ident[ident.index(after: open)..<$0]) }
+            } ?? ""
+            guard !result.stdout.contains(0),
+                  let blame = FileBlame.parse(result.stdout, path: path, head: head, userEmail: email.isEmpty ? nil : email) else {
+                throw FolmiError.unsupported("这个文件不是文本，读不出每行的作者。")
+            }
+            return blame
         }
-        arguments += [head, "--", path]
-        let result = try git.run(arguments, timeout: 30, stdoutLimit: 64 * 1_024 * 1_024)
-        // The identity new commits get (config or GIT_AUTHOR_EMAIL), so the user's own lines read 你.
-        let ident = try git.run(["var", "GIT_AUTHOR_IDENT"], allowFailure: true).text
-        let email = ident.firstIndex(of: "<").flatMap { open in
-            ident[open...].firstIndex(of: ">").map { String(ident[ident.index(after: open)..<$0]) }
-        } ?? ""
-        guard !result.stdout.contains(0),
-              let blame = FileBlame.parse(result.stdout, path: path, head: head, userEmail: email.isEmpty ? nil : email) else {
-            throw FolmiError.unsupported("这个文件不是文本，读不出每行的作者。")
-        }
-        return blame
     }
 
     /// Commits that changed lines `first...last` (1-based, as HEAD has them), newest first.
     public func lineHistory(path: String, first: Int, last: Int, limit: Int = 20) async throws -> [FileBlame.Commit] {
-        let git = try runner()
-        guard first >= 1, last >= first else { return [] }
-        let text = try git.run(["log", "-s", "-n", String(limit), "-L\(first),\(last):\(path)",
-                                "--format=%x01%H%x00%an%x00%ae%x00%at%x00%s", "HEAD"], allowFailure: true, timeout: 30).text
-        return text.components(separatedBy: "\u{1}").compactMap { record in
-            let fields = record.trimmingCharacters(in: .newlines).components(separatedBy: "\0")
-            guard fields.count >= 5, !fields[0].isEmpty else { return nil }
-            return FileBlame.Commit(id: fields[0], author: fields[1], email: fields[2],
-                                    date: Date(timeIntervalSince1970: TimeInterval(fields[3]) ?? 0), subject: fields[4])
+        try await read { git in
+            guard first >= 1, last >= first else { return [] }
+            let text = try git.run(["log", "-s", "-n", String(limit), "-L\(first),\(last):\(path)",
+                                    "--format=%x01%H%x00%an%x00%ae%x00%at%x00%s", "HEAD"], allowFailure: true, timeout: 30).text
+            return text.components(separatedBy: "\u{1}").compactMap { record in
+                let fields = record.trimmingCharacters(in: .newlines).components(separatedBy: "\0")
+                guard fields.count >= 5, !fields[0].isEmpty else { return nil }
+                return FileBlame.Commit(id: fields[0], author: fields[1], email: fields[2],
+                                        date: Date(timeIntervalSince1970: TimeInterval(fields[3]) ?? 0), subject: fields[4])
+            }
         }
     }
 }

@@ -18,6 +18,11 @@ enum MarkdownHTML {
     }
 
     static func render(_ text: String, options: Options = Options()) -> String {
+        renderBlocks(text, options: options).joined()
+    }
+
+    /// Each entry owns one outer element, with the source positions of its nested content intact.
+    static func renderBlocks(_ text: String, options: Options = Options()) -> [String] {
         var renderer = Renderer(options: options)
         return renderer.document(text)
     }
@@ -95,7 +100,7 @@ private struct Renderer {
 
     // MARK: Blocks
 
-    mutating func document(_ text: String) -> String {
+    mutating func document(_ text: String) -> [String] {
         var lines: [SourceLine] = []
         var offset = 0
         for (number, raw) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
@@ -105,11 +110,8 @@ private struct Renderer {
             lines.append(SourceLine(text: line, number: number, offset: offset))
             offset += length + 1
         }
-        var html = ""
-        var start = 0
-        if let (meta, next) = frontMatter(lines) { html += meta; start = next }
-        html += blocks(lines[start...])
-        return html
+        if let (meta, next) = frontMatter(lines) { return [meta] + renderBlocks(lines[next...]) }
+        return renderBlocks(lines[...])
     }
 
     /// YAML front matter (`---` … `---` on the first lines), shown as a quiet properties block.
@@ -121,44 +123,42 @@ private struct Renderer {
     }
 
     private mutating func blocks(_ lines: ArraySlice<SourceLine>) -> String {
-        var html = ""
+        renderBlocks(lines).joined()
+    }
+
+    private mutating func renderBlocks(_ lines: ArraySlice<SourceLine>) -> [String] {
+        var result: [String] = []
         var index = lines.startIndex
         while index < lines.endIndex {
-            let line = lines[index]
-            if line.isBlank { index += 1; continue }
-            if line.indent >= 4 {
-                index = indentedCode(lines, from: index, into: &html); continue
-            }
-            let trimmed = line.text.trimmingCharacters(in: .whitespaces)
-            if let fence = fence(trimmed) {
-                index = fencedCode(lines, from: index, fence: fence, into: &html); continue
-            }
-            if trimmed.hasPrefix("$$"), let next = mathBlock(lines, from: index, into: &html) {
-                index = next; continue
-            }
-            if let (level, title) = atxHeading(trimmed) {
-                html += heading(level, title, line: line.number, end: line.number)
-                index += 1; continue
-            }
-            if isThematicBreak(trimmed) {
-                html += "<hr data-line=\"\(line.number)\" data-end=\"\(line.number)\">\n"
-                index += 1; continue
-            }
-            if trimmed.hasPrefix(">") {
-                index = quote(lines, from: index, into: &html); continue
-            }
-            if trimmed.hasPrefix("<"), MarkdownRawHTML.blockStart(trimmed) != nil {
-                index = rawHTML(lines, from: index, into: &html); continue
-            }
-            if index + 1 < lines.endIndex, line.text.contains("|"), let aligns = delimiterRow(lines[index + 1].text) {
-                index = table(lines, from: index, aligns: aligns, into: &html); continue
-            }
-            if let marker = listMarker(line.text) {
-                index = list(lines, from: index, first: marker, into: &html); continue
-            }
-            index = paragraph(lines, from: index, into: &html)
+            if lines[index].isBlank { index += 1; continue }
+            var html = ""
+            index = block(lines, at: index, into: &html)
+            result.append(html)
         }
-        return html
+        return result
+    }
+
+    private mutating func block(_ lines: ArraySlice<SourceLine>, at index: Int, into html: inout String) -> Int {
+        let line = lines[index]
+        if line.indent >= 4 { return indentedCode(lines, from: index, into: &html) }
+        let trimmed = line.text.trimmingCharacters(in: .whitespaces)
+        if let fence = fence(trimmed) { return fencedCode(lines, from: index, fence: fence, into: &html) }
+        if trimmed.hasPrefix("$$"), let next = mathBlock(lines, from: index, into: &html) { return next }
+        if let (level, title) = atxHeading(trimmed) {
+            html = heading(level, title, line: line.number, end: line.number)
+            return index + 1
+        }
+        if isThematicBreak(trimmed) {
+            html = "<hr data-line=\"\(line.number)\" data-end=\"\(line.number)\">\n"
+            return index + 1
+        }
+        if trimmed.hasPrefix(">") { return quote(lines, from: index, into: &html) }
+        if trimmed.hasPrefix("<"), MarkdownRawHTML.blockStart(trimmed) != nil { return rawHTML(lines, from: index, into: &html) }
+        if index + 1 < lines.endIndex, line.text.contains("|"), let aligns = delimiterRow(lines[index + 1].text) {
+            return table(lines, from: index, aligns: aligns, into: &html)
+        }
+        if let marker = listMarker(line.text) { return list(lines, from: index, first: marker, into: &html) }
+        return paragraph(lines, from: index, into: &html)
     }
 
     private func range(_ first: SourceLine, _ last: SourceLine) -> String {
@@ -575,11 +575,12 @@ private struct Renderer {
         let characters = Array(text)
         var out = ""
         out.reserveCapacity(text.utf8.count + 16)
-        inline(characters, 0, characters.count, into: &out)
+        let codeRuns = text.utf8.contains(96) ? CodeRuns(characters) : nil
+        inline(characters, 0, characters.count, codeRuns: codeRuns, into: &out)
         return out
     }
 
-    private func inline(_ c: [Character], _ from: Int, _ to: Int, into out: inout String) {
+    private func inline(_ c: [Character], _ from: Int, _ to: Int, codeRuns: CodeRuns?, into out: inout String) {
         var i = from
         while i < to {
             let ch = c[i]
@@ -590,7 +591,7 @@ private struct Renderer {
                 }
             case "`":
                 let run = count(c, i, to, "`")
-                if let close = findRun(c, i + run, to, "`", run) {
+                if let close = codeRuns?.closing(c, after: i + run, before: to, length: run) {
                     var code = String(c[(i + run)..<close]).replacingOccurrences(of: "\n", with: " ")
                     if code.count >= 2, code.hasPrefix(" "), code.hasSuffix(" "), code.contains(where: { $0 != " " }) { code = String(code.dropFirst().dropLast()) }
                     out += "<code>\(MarkdownHTML.escape(code))</code>"
@@ -598,13 +599,13 @@ private struct Renderer {
                 }
                 out += String(repeating: "`", count: run); i += run; continue
             case "$":
-                if let (tex, display, end) = math(c, i, to) {
+                if let (tex, display, end) = math(c, i, to, codeRuns: codeRuns) {
                     let source = MarkdownHTML.escape(tex)
                     out += "<span class=\"math\(display ? " display" : "")\" data-tex=\"\(source)\"><code>\(source)</code></span>"
                     i = end; continue
                 }
             case "!":
-                if i + 1 < to, c[i + 1] == "[", let link = parseLink(c, i + 1, to) {
+                if i + 1 < to, c[i + 1] == "[", let link = parseLink(c, i + 1, to, codeRuns: codeRuns) {
                     let alt = String(c[link.textStart..<link.textEnd])
                     if let source = options.imageSource(link.destination) {
                         out += "<img src=\"\(MarkdownHTML.escape(source))\" alt=\"\(MarkdownHTML.escape(plain(alt)))\" loading=\"lazy\""
@@ -615,7 +616,7 @@ private struct Renderer {
                     i = link.end; continue
                 }
             case "[":
-                if i + 1 < to, c[i + 1] == "[", let close = find(c, i + 2, to, ["]", "]"]), !c[(i + 2)..<close].contains("\n"), close > i + 2 {
+                if i + 1 < to, c[i + 1] == "[", let close = find(c, i + 2, to, "]", codeRuns: codeRuns), !c[(i + 2)..<close].contains("\n"), close > i + 2 {
                     let inner = String(c[(i + 2)..<close])
                     let parts = inner.split(separator: "|", maxSplits: 1).map(String.init)
                     let target = parts[0].trimmingCharacters(in: .whitespaces)
@@ -623,10 +624,10 @@ private struct Renderer {
                     out += "<a class=\"wiki\" href=\"#\" data-href=\"\(MarkdownHTML.escape("[[" + target + "]]"))\">\(MarkdownHTML.escape(label))</a>"
                     i = close + 2; continue
                 }
-                if let link = parseLink(c, i, to) {
+                if let link = parseLink(c, i, to, codeRuns: codeRuns) {
                     out += "<a href=\"\(MarkdownHTML.escape(link.destination))\" data-href=\"\(MarkdownHTML.escape(link.destination))\""
                         + (link.title.map { " title=\"\(MarkdownHTML.escape($0))\"" } ?? "") + ">"
-                    inline(c, link.textStart, link.textEnd, into: &out)
+                    inline(c, link.textStart, link.textEnd, codeRuns: codeRuns, into: &out)
                     out += "</a>"
                     i = link.end; continue
                 }
@@ -647,17 +648,17 @@ private struct Renderer {
                     out += String(c[i...semicolon]); i = semicolon + 1; continue
                 }
             case "*", "_":
-                if let (html, next) = emphasis(c, i, to) { out += html; i = next; continue }
+                if let (html, next) = emphasis(c, i, to, codeRuns: codeRuns) { out += html; i = next; continue }
                 let run = count(c, i, to, ch)
                 out += String(repeating: ch, count: run); i += run; continue
             case "~":
-                if i + 1 < to, c[i + 1] == "~", i + 2 < to, !c[i + 2].isWhitespace, let close = find(c, i + 2, to, ["~", "~"]), close > i + 2, !c[close - 1].isWhitespace {
-                    out += "<del>"; inline(c, i + 2, close, into: &out); out += "</del>"
+                if i + 1 < to, c[i + 1] == "~", i + 2 < to, !c[i + 2].isWhitespace, let close = find(c, i + 2, to, "~", codeRuns: codeRuns), close > i + 2, !c[close - 1].isWhitespace {
+                    out += "<del>"; inline(c, i + 2, close, codeRuns: codeRuns, into: &out); out += "</del>"
                     i = close + 2; continue
                 }
             case "=":
-                if i + 1 < to, c[i + 1] == "=", i + 2 < to, !c[i + 2].isWhitespace, let close = find(c, i + 2, to, ["=", "="]), close > i + 2, !c[close - 1].isWhitespace {
-                    out += "<mark>"; inline(c, i + 2, close, into: &out); out += "</mark>"
+                if i + 1 < to, c[i + 1] == "=", i + 2 < to, !c[i + 2].isWhitespace, let close = find(c, i + 2, to, "=", codeRuns: codeRuns), close > i + 2, !c[close - 1].isWhitespace {
+                    out += "<mark>"; inline(c, i + 2, close, codeRuns: codeRuns, into: &out); out += "</mark>"
                     i = close + 2; continue
                 }
             case "h", "m", "w":
@@ -683,9 +684,9 @@ private struct Renderer {
 
     /// Inline math, pandoc's rules: `$$…$$`, or `$…$` where the opening `$` is followed by a non-space, the closing
     /// one preceded by a non-space and not followed by a digit (so "$5 and $10" stays text). `\$` is a literal dollar.
-    private func math(_ c: [Character], _ i: Int, _ to: Int) -> (String, Bool, Int)? {
+    private func math(_ c: [Character], _ i: Int, _ to: Int, codeRuns: CodeRuns?) -> (String, Bool, Int)? {
         if i + 1 < to, c[i + 1] == "$" {
-            guard let close = find(c, i + 2, to, ["$", "$"]), close > i + 2 else { return nil }
+            guard let close = find(c, i + 2, to, "$", codeRuns: codeRuns), close > i + 2 else { return nil }
             return (String(c[(i + 2)..<close]).trimmingCharacters(in: .whitespacesAndNewlines), true, close + 2)
         }
         guard i + 1 < to, !c[i + 1].isWhitespace else { return nil }
@@ -708,33 +709,69 @@ private struct Renderer {
         while at + n < to, c[at + n] == character { n += 1 }
         return n
     }
-    /// The start of the next run of exactly `length` copies of `character`.
-    private func findRun(_ c: [Character], _ from: Int, _ to: Int, _ character: Character, _ length: Int) -> Int? {
-        var i = from
-        while i < to {
-            if c[i] == character {
-                let run = count(c, i, to, character)
-                if run == length { return i }
-                i += run
-            } else { i += 1 }
-        }
-        return nil
-    }
-    private func find(_ c: [Character], _ from: Int, _ to: Int, _ pattern: [Character]) -> Int? {
-        guard to - from >= pattern.count else { return nil }
-        var i = from
-        while i <= to - pattern.count {
-            if c[i] == "\\" { i += 2; continue }
-            if c[i] == "`", let close = findRun(c, i + count(c, i, to, "`"), to, "`", count(c, i, to, "`")) {
-                i = close + count(c, close, to, "`"); continue
+    /// Closing runs are indexed once so a failed opener never scans the rest of the paragraph.
+    private struct CodeRuns {
+        private var startsByLength: [Int: [Int]] = [:]
+        private var ranges: [Range<Int>] = []
+
+        init(_ characters: [Character]) {
+            var i = 0
+            while i < characters.count {
+                guard characters[i] == "`" else { i += 1; continue }
+                let start = i
+                repeat { i += 1 } while i < characters.count && characters[i] == "`"
+                startsByLength[i - start, default: []].append(start)
+                ranges.append(start..<i)
             }
-            if Array(c[i..<(i + pattern.count)]) == pattern { return i }
+        }
+
+        func closing(_ characters: [Character], after from: Int, before to: Int, length: Int) -> Int? {
+            guard to - from >= length else { return nil }
+            if let starts = startsByLength[length] {
+                var low = 0, high = starts.count
+                while low < high {
+                    let middle = (low + high) / 2
+                    if starts[middle] < from { low = middle + 1 } else { high = middle }
+                }
+                if low < starts.count, starts[low] + length <= to { return starts[low] }
+            }
+            // Inline recursion may end in the middle of a run, shortening it within this span.
+            let final = to - length
+            if to < characters.count, characters[to] == "`", characters[to - 1] == "`",
+               run(at: to - 1).lowerBound == final { return final }
+            return nil
+        }
+
+        func run(at index: Int) -> Range<Int> {
+            var low = 0, high = ranges.count
+            while low < high {
+                let middle = (low + high) / 2
+                if ranges[middle].upperBound <= index { low = middle + 1 } else { high = middle }
+            }
+            return ranges[low]
+        }
+    }
+
+    private func codeSpanEnd(_ c: [Character], at start: Int, before end: Int, runs: CodeRuns?) -> Int? {
+        guard let runs else { return nil }
+        let length = min(runs.run(at: start).upperBound, end) - start
+        return runs.closing(c, after: start + length, before: end, length: length).map { $0 + length }
+    }
+
+    private func find(_ c: [Character], _ from: Int, _ to: Int, _ delimiter: Character, codeRuns: CodeRuns?) -> Int? {
+        var i = from
+        while i + 1 < to {
+            if c[i] == "\\" { i += 2; continue }
+            if c[i] == "`", let end = codeSpanEnd(c, at: i, before: to, runs: codeRuns) {
+                i = end; continue
+            }
+            if c[i] == delimiter, c[i + 1] == delimiter { return i }
             i += 1
         }
         return nil
     }
 
-    private func emphasis(_ c: [Character], _ i: Int, _ to: Int) -> (String, Int)? {
+    private func emphasis(_ c: [Character], _ i: Int, _ to: Int, codeRuns: CodeRuns?) -> (String, Int)? {
         let ch = c[i]
         let run = min(count(c, i, to, ch), 3)
         let open = i + count(c, i, to, ch) - run
@@ -745,8 +782,8 @@ private struct Renderer {
             var j = open + length
             while j < to {
                 if c[j] == "\\" { j += 2; continue }
-                if c[j] == "`", let close = findRun(c, j + count(c, j, to, "`"), to, "`", count(c, j, to, "`")) { j = close + count(c, close, to, "`"); continue }
-                if c[j] == "[" , let link = parseLink(c, j, to) { j = link.end; continue }
+                if c[j] == "`", let end = codeSpanEnd(c, at: j, before: to, runs: codeRuns) { j = end; continue }
+                if c[j] == "[" , let link = parseLink(c, j, to, codeRuns: codeRuns) { j = link.end; continue }
                 if c[j] == ch {
                     let closing = count(c, j, to, ch)
                     let after = j + closing < to ? c[j + closing] : " "
@@ -757,7 +794,7 @@ private struct Renderer {
                         let tags = length == 3 ? ["<strong><em>", "</em></strong>"] : length == 2 ? ["<strong>", "</strong>"] : ["<em>", "</em>"]
                         html += tags[0]
                         var inner = ""
-                        inline(c, open + length, j, into: &inner)
+                        inline(c, open + length, j, codeRuns: codeRuns, into: &inner)
                         html += inner + tags[1]
                         return (html, j + length)
                     }
@@ -772,14 +809,14 @@ private struct Renderer {
     private struct Link { let textStart: Int; let textEnd: Int; let destination: String; let title: String?; let end: Int }
 
     /// `[text](destination "title")` starting at the `[`.
-    private func parseLink(_ c: [Character], _ open: Int, _ to: Int) -> Link? {
+    private func parseLink(_ c: [Character], _ open: Int, _ to: Int, codeRuns: CodeRuns?) -> Link? {
         var depth = 0
         var i = open
         var close: Int?
         while i < to {
             let ch = c[i]
             if ch == "\\" { i += 2; continue }
-            if ch == "`", let end = findRun(c, i + count(c, i, to, "`"), to, "`", count(c, i, to, "`")) { i = end + count(c, end, to, "`"); continue }
+            if ch == "`", let end = codeSpanEnd(c, at: i, before: to, runs: codeRuns) { i = end; continue }
             if ch == "[" { depth += 1 }
             if ch == "]" { depth -= 1; if depth == 0 { close = i; break } }
             i += 1

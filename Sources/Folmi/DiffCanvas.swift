@@ -130,10 +130,13 @@ final class DiffRowsCanvas: NSView {
         followViewport()
     }
     override func layout() {
+        let trace = PerfLog.measuringUI ? PerfLog.uiTrace(for: "allChanges.open", "allChanges.refreshFrame") : nil
+        let started = trace.map { _ in ContinuousClock.now }
         super.layout()
         clampOffsets()
         if pendingSearchReveal { revealSearchHit() }
         followViewport()
+        if let started { PerfLog.uiPhase(trace, "canvasLayout", since: started) }
     }
 
     /// Live tiles, in canvas coordinates; for tests and accessibility of what is painted.

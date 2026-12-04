@@ -140,10 +140,13 @@ struct FolmiCardShape: ViewModifier {
             .overlay {
                 ZStack {
                     shape.strokeBorder(.themed(.border), lineWidth: min(1, style.borderWidth))
-                    if focused, style.focusRing, let signal = theme.definition.colors(dark: dark).signal {
+                    if style.focusRing, let signal = theme.definition.colors(dark: dark).signal {
                         // 青柠: a ring just outside the edge with a soft bloom, the only emissive layer.
                         shape.inset(by: -2.5).stroke(signal.color, lineWidth: 2)
-                            .shadow(color: signal.color.opacity(dark ? 0.45 : 0.6), radius: 8)
+                            .shadow(color: signal.color.opacity(dark ? 0.45 : 0.6), radius: focused ? 8 : 3)
+                            .scaleEffect(focused || reduceMotion ? 1 : 0.994)
+                            .opacity(focused ? 1 : 0)
+                            .animation(reduceMotion ? nil : .spring(duration: 0.24, bounce: 0.14), value: focused)
                     } else if focused {
                         // Focus belongs to the header; the reading surface keeps a quiet boundary.
                         FocusLine(sweep: style.focusSweep && !reduceMotion, style: .themed(.accent, opacity: style.focusLineOpacity))

@@ -67,6 +67,7 @@ private struct StandardProminentButtonStyle: ButtonStyle {
         @Environment(\.isEnabled) private var enabled
         @Environment(\.controlSize) private var controlSize
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @State private var hovered = false
 
         private var colors: ThemeColors { theme.definition.colors(dark: colorScheme == .dark) }
         private var small: Bool { controlSize == .small || controlSize == .mini }
@@ -94,18 +95,28 @@ private struct StandardProminentButtonStyle: ButtonStyle {
                 .foregroundStyle(text)
                 .padding(.horizontal, small ? (pill ? 11 : 9) : (clay || pill ? 14 : 12)).padding(.vertical, small ? 3 : 5)
                 .background {
-                    // The ink pill sits one level up on a small contact shadow that tightens while pressed.
+                    // The ink pill sits one level up on a small contact shadow that lifts slightly on hover and tightens while pressed.
                     shape.fill(face)
-                        .shadow(color: .black.opacity(pill && enabled ? (pressed ? 0.12 : 0.2) : 0), radius: pressed ? 0.5 : 1.5, y: pressed ? 0.5 : 1)
+                        .shadow(color: .black.opacity(pill && enabled ? (pressed ? 0.12 : hovered ? 0.26 : 0.2) : 0),
+                                radius: pressed ? 0.5 : hovered ? 2.5 : 1.5, y: pressed ? 0.5 : hovered ? 1.5 : 1)
                 }
                 // Only the square pixel theme has a hard shadow, so its edge is an inset rectangle.
-                .overlay { if hard > 0 { Rectangle().strokeBorder(colors.border.color, lineWidth: theme.style.borderWidth) } }
+                .overlay {
+                    if hard > 0 {
+                        Rectangle().strokeBorder(colors.border.color, lineWidth: theme.style.borderWidth)
+                    } else if pill, enabled {
+                        Capsule().strokeBorder(LinearGradient(colors: [Color.white.opacity(hovered ? 0.28 : 0.14), .clear],
+                                                              startPoint: .top, endPoint: .bottom), lineWidth: 1)
+                    }
+                }
                 .background { edge(shape) }
                 .offset(x: hard > 0 ? sink : 0, y: sink)
                 .scaleEffect(pressed && hard == 0 && lip == 0 && !reduceMotion ? Metrics.pressScale : 1)
                 .padding(.bottom, lip)
                 .dissolve(value: pressed, animation: Motion.press)
+                .dissolve(value: hovered, animation: Motion.hover)
                 .contentShape(shape)
+                .onHover { hovered = $0 }
                 .pointerCursor()
         }
 

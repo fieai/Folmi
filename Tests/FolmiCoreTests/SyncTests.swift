@@ -49,6 +49,53 @@ private final class SyncFixture {
 }
 
 final class SyncTests: XCTestCase {
+    func testBranchOverviewAndFocusedHistory() async throws {
+        let f = try SyncFixture()
+        let initial = try f.head()
+        try f.git(["remote", "set-head", "origin", "main"])
+        try f.git(["tag", "-a", "v1", "-m", "first release"])
+        try f.git(["switch", "-c", "feature"])
+        try f.write("feature.txt", "a\n"); try f.git(["add", "."]); try f.git(["commit", "-m", "Feature work"])
+        try f.git(["push", "-u", "origin", "feature"])
+        try f.write("feature.txt", "b\n"); try f.git(["commit", "-am", "Unpushed"])
+        try f.remoteCommit("sample.txt", "one\n", "Colleague")
+        try f.other(["switch", "-c", "codex/side"]); try f.other(["commit", "--allow-empty", "-m", "Side"])
+        try f.other(["push", "origin", "codex/side"])
+        try f.fetch()
+
+        let overview = try await f.repo.branchOverview()
+        XCTAssertEqual(overview.current, "refs/heads/feature")
+        XCTAssertEqual(overview.focus, ["refs/heads/feature", "refs/remotes/origin/feature", "refs/remotes/origin/main"],
+                       "current branch, its upstream, then the remote's default branch")
+        let feature = try XCTUnwrap(overview.ref("refs/heads/feature"))
+        XCTAssertEqual(feature.upstream, "refs/remotes/origin/feature")
+        XCTAssertEqual(feature.ahead, 1); XCTAssertEqual(feature.behind, 0)
+        let main = try XCTUnwrap(overview.ref("refs/heads/main"))
+        XCTAssertEqual(main.behind, 1)
+        XCTAssertNil(overview.ref("refs/remotes/origin/HEAD"), "origin/HEAD only points at the default branch")
+        let side = try XCTUnwrap(overview.ref(decorated: "origin/codex/side"))
+        XCTAssertEqual(side.remote, "origin"); XCTAssertEqual(side.branch, "codex/side"); XCTAssertEqual(side.kind, .remote)
+        XCTAssertEqual(overview.ref(decorated: "tag: v1")?.commit, initial, "annotated tags point at their commit")
+        XCTAssertEqual(overview.ref(decorated: "codex/side")?.kind, nil, "only a remote branch by that name")
+
+        let focused = Set(try await f.repo.history(scope: .focus).map(\.subject))
+        XCTAssertEqual(focused, ["Unpushed", "Feature work", "Colleague", "Initial"])
+        let chosen = try await f.repo.history(scope: .refs(["refs/remotes/origin/codex/side", "refs/heads/deleted"]))
+        XCTAssertEqual(Set(chosen.map(\.subject)), ["Side", "Colleague", "Initial"], "missing refs are skipped")
+        let none = try await f.repo.history(scope: .refs(["refs/heads/deleted"]))
+        XCTAssertTrue(none.isEmpty)
+        let all = Set(try await f.repo.history(scope: .allBranches).map(\.subject))
+        XCTAssertTrue(all.isSuperset(of: ["Side", "Unpushed", "Colleague"]))
+    }
+
+    func testBranchTrackParsing() {
+        XCTAssertEqual(BranchOverview.track("ahead 2, behind 1").ahead, 2)
+        XCTAssertEqual(BranchOverview.track("ahead 2, behind 1").behind, 1)
+        XCTAssertEqual(BranchOverview.track("behind 3").ahead, 0)
+        XCTAssertTrue(BranchOverview.track("gone").gone)
+        XCTAssertEqual(BranchOverview.track("").behind, 0)
+    }
+
     func testFetchWithoutRemoteDoesNothing() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("folmi-test-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

@@ -110,17 +110,77 @@ private struct PixelBurstCanvas: View, Animatable {
     }
 }
 
+/// 青柠's version: two concentric lime signal rings expand outward from the capsule with a few soft luminous motes,
+/// matching its glass-and-signal visual language.
+private struct LimePulseCanvas: View, Animatable {
+    nonisolated var progress: Double
+    let kind: TerrazzoParticleKind
+    let signal: ThemeRGB
+    nonisolated var animatableData: Double {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            Canvas { context, _ in
+                guard progress > 0, progress < 1, geometry.size.width > 0, geometry.size.height > 0 else { return }
+                context.translateBy(x: 24, y: 24)
+                let size = geometry.size
+                let maxExpand: CGFloat = kind == .activation ? 9 : 16
+
+                // Two staggered rings: primary crisp ring + softer trailing echo.
+                for (delay, weight) in [(0.0, 1.0), (0.16, 0.55)] {
+                    let local = max(0, min(1, (progress - delay) / (1 - delay)))
+                    guard local > 0, local < 1 else { continue }
+                    let eased = 1 - pow(1 - local, 2.2)
+                    let expand = CGFloat(eased) * maxExpand
+                    let rect = CGRect(x: -expand, y: -expand, width: size.width + expand * 2, height: size.height + expand * 2)
+                    let corner = rect.height / 2
+                    let path = Path(roundedRect: rect, cornerRadius: corner)
+                    let alpha = sin(local * .pi) * pow(1 - local, 0.5) * weight
+                    var bloom = context
+                    bloom.addFilter(.blur(radius: 4))
+                    bloom.stroke(path, with: .color(signal.color.opacity(alpha * 0.55)), lineWidth: 3)
+                    context.stroke(path, with: .color(signal.color.opacity(alpha * 0.9)), lineWidth: 1.5)
+                }
+
+                // Soft luminous motes drifting outward along the top and bottom edges.
+                let count = kind == .activation ? 6 : 10
+                let drift = CGFloat(1 - pow(1 - progress, 2)) * (kind == .activation ? 10 : 18)
+                let moteAlpha = min(1, progress * 6) * pow(1 - progress, 0.9)
+                for index in 0..<count {
+                    let unit = CGFloat((index * 41 + 17) % 100) / 100
+                    let top = index.isMultiple(of: 2)
+                    let x = 8 + unit * max(0, size.width - 16) + (unit - 0.5) * drift * 0.5
+                    let y = top ? -4 - drift * (0.7 + CGFloat(index % 3) * 0.15)
+                                : size.height + 4 + drift * (0.7 + CGFloat(index % 3) * 0.15)
+                    let r: CGFloat = index.isMultiple(of: 3) ? 2.1 : 1.5
+                    let dot = Path(ellipseIn: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2))
+                    context.fill(dot, with: .color(signal.color.opacity(moteAlpha * 0.85)))
+                }
+            }
+            .frame(width: geometry.size.width + 48, height: geometry.size.height + 48)
+            .offset(x: -24, y: -24)
+        }
+    }
+}
+
 private struct TerrazzoBurstPlayback: View {
     let kind: TerrazzoParticleKind
     let colors: [ThemeRGB]
     /// Set for 像素: draw square blocks with this edge instead of shards.
     var pixelEdge: ThemeRGB? = nil
+    /// Set for 青柠: draw expanding lime signal rings instead of shards.
+    var limeSignal: ThemeRGB? = nil
     let finished: () -> Void
     @State private var progress = 0.0
 
     var body: some View {
         Group {
-            if let pixelEdge {
+            if let limeSignal {
+                LimePulseCanvas(progress: progress, kind: kind, signal: limeSignal)
+            } else if let pixelEdge {
                 PixelBurstCanvas(progress: progress, kind: kind, colors: colors, edge: pixelEdge)
             } else {
                 TerrazzoBurstCanvas(progress: progress, kind: kind, colors: colors)
@@ -144,7 +204,7 @@ private struct TerrazzoParticleFeedback: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
 
-    private var enabled: Bool { (theme == .terrazzo || theme == .pixel) && !reduceMotion && scenePhase == .active }
+    private var enabled: Bool { (theme == .terrazzo || theme == .pixel || theme == .lime) && !reduceMotion && scenePhase == .active }
 
     func body(content: Content) -> some View {
         content
@@ -152,9 +212,12 @@ private struct TerrazzoParticleFeedback: ViewModifier {
                 if enabled, let current = playback {
                     let palette = theme.definition.colors(dark: colorScheme == .dark)
                     let pixel = theme == .pixel
+                    let lime = theme == .lime
                     let colors = pixel ? [palette.removed, palette.markFill(.modified), palette.accent, palette.added]
                         : palette.primaryMaterial?.speckles ?? [palette.accent]
-                    TerrazzoBurstPlayback(kind: kind, colors: colors, pixelEdge: pixel ? palette.border : nil) {
+                    TerrazzoBurstPlayback(kind: kind, colors: colors,
+                                          pixelEdge: pixel ? palette.border : nil,
+                                          limeSignal: lime ? (palette.signal ?? palette.accent) : nil) {
                         if playback == current { playback = nil }
                     }
                     .id(current)
@@ -170,7 +233,7 @@ private struct TerrazzoParticleFeedback: ViewModifier {
 
 extension View {
     /// A short burst when something finishes (review done, commit landed): mineral grains under 石墨, pixel blocks
-    /// under 像素, nothing elsewhere or under Reduce Motion.
+    /// under 像素, signal rings under 青柠, nothing elsewhere or under Reduce Motion.
     func terrazzoParticles(trigger: Int, kind: TerrazzoParticleKind = .completion) -> some View {
         modifier(TerrazzoParticleFeedback(trigger: trigger, kind: kind))
     }

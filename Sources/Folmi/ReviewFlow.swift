@@ -134,9 +134,15 @@ extension FolmiModel {
     // MARK: Review progress
 
     /// Keys of every staged line right now, the same keys the review uses (see `ReviewProgress.stagedHunks`).
-    func stagedLineKeys() async -> Set<String> {
-        guard let repository, let patch = try? await repository.stagedPatch(limit: 4_000_000).patch else { return [] }
-        return Set(ReviewProgress.stagedHunks(patch: patch).flatMap(\.keys))
+    func stagedLineKeys(paths: [String], before state: RepositorySnapshot? = nil) async -> Set<String> {
+        if let state {
+            if !state.files.contains(where: { $0.hasStaged && paths.contains($0.path) }) { return [] }
+            if let check = commitCheck, check.fingerprint == state.fingerprint, check.stagedHunksComplete {
+                return Set(check.stagedHunks.filter { paths.contains($0.path) }.flatMap(\.keys))
+            }
+        }
+        guard let repository, let patch = try? await repository.stagedReviewPatch(paths: paths) else { return [] }
+        return await Task.detached { Set(ReviewProgress.stagedHunks(patch: patch).flatMap(\.keys)) }.value
     }
 
     /// Staging from Folmi (a checkbox, 全部暂存, a hunk or lines) is the user's own 收下: what it added to the index
@@ -156,7 +162,7 @@ extension FolmiModel {
     }
     /// Line keys of a diff, counted together with the same file's staged lines (see `ReviewProgress`).
     func reviewKeys(_ diff: FileDiff) -> [Int: String] {
-        let staged = diff.area == .working ? allChanges.first { $0.area == .staged && $0.file.path == diff.file.path } : nil
+        let staged = diff.area == .working ? allChangesPage.byKey["staged:" + diff.file.path] : nil
         return ReviewKeyCache.keys(diff, staged: staged)
     }
     func isSeen(_ hunk: DiffHunk, in diff: FileDiff) -> Bool {
@@ -216,7 +222,10 @@ extension FolmiModel {
             askDiscardFiles([diff.file], diff: diff, succeeded: succeeded)
         }
     }
-    var reviewTally: ReviewTally { ReviewTally.make(allChanges, ledger: reviewLedger, keys: ReviewKeyCache.keys) }
+    var reviewTally: ReviewTally {
+        if content != .allChanges && allChanges.isEmpty, let openingReviewTally { return openingReviewTally }
+        return reviewProgress(in: allChangesPage).tally
+    }
 
     /// A ⏎ that went through: the count, the tour step and the marks it carries. When it changed Git (`undoable`),
     /// the keys it marked ride on that undo entry, so ⌘Z puts the change back as unseen too.
@@ -450,15 +459,19 @@ extension FolmiModel {
     // MARK: Diff cache
 
     func cachedDiff(_ file: FileChange, area: ChangeArea) -> FileDiff? {
-        guard let fingerprint = snapshot?.fingerprint else { return nil }
-        if diffCacheFingerprintValue != fingerprint { diffCache = [:]; diffCacheFingerprintValue = fingerprint }
-        return diffCache[area.rawValue + "\0" + file.path]
+        guard let snapshot,
+              let diff = diffCache[DiffCacheKey(root: snapshot.root, area: area, path: file.path)],
+              diff.file == file, diff.file.revision == file.revision,
+              file.revision != nil || diff.snapshotFingerprint == snapshot.fingerprint else { return nil }
+        return diff.bound(to: snapshot.fingerprint)
     }
     func storeDiff(_ diff: FileDiff, fingerprint: String) {
-        guard snapshot?.fingerprint == fingerprint else { return }
-        if diffCacheFingerprintValue != fingerprint { diffCache = [:]; diffCacheFingerprintValue = fingerprint }
-        if diffCache.count > 400 { diffCache = [:] }
-        diffCache[diff.area.rawValue + "\0" + diff.file.path] = diff
+        guard let snapshot, snapshot.fingerprint == fingerprint else { return }
+        let key = DiffCacheKey(root: snapshot.root, area: diff.area, path: diff.file.path)
+        if diffCache[key] == nil, diffCache.count >= 400, let victim = diffCache.keys.first {
+            diffCache.removeValue(forKey: victim)
+        }
+        diffCache[key] = diff
     }
     /// Reads a diff for display: from the cache, else with the quick read that trusts the snapshot.
     func displayDiff(_ file: FileChange, area: ChangeArea) async throws -> FileDiff {
@@ -467,20 +480,27 @@ extension FolmiModel {
         let start = ContinuousClock.now
         let diff = try await repository.diff(for: file, area: area, snapshotFingerprint: fingerprint)
         PerfLog.interval("diff.read", since: start, detail: file.path)
-        storeDiff(diff, fingerprint: fingerprint)
+        if self.repository === repository { storeDiff(diff, fingerprint: fingerprint) }
         return diff
     }
     /// Loads the neighbours of the selected change so the next ↓ shows at once.
     func prefetchNeighbours(of id: String?) {
         prefetchTaskValue?.cancel()
-        let files = visibleFiles
-        guard let id, let index = files.firstIndex(where: { $0.id == id }) else { return }
-        let area = self.area
-        let around = [index + 1, index - 1, index + 2].filter(files.indices.contains).map { files[$0] }
-        prefetchTaskValue = Task { [weak self] in
-            for file in around {
-                guard let self, !Task.isCancelled else { return }
-                _ = try? await self.displayDiff(file, area: area)
+        guard let id else { return }
+        let request = diffRequest
+        // The active patch and its list update get the frame before speculative reads start.
+        PerfLog.afterFrame { [weak self] in
+            guard let self, self.diffRequest == request else { return }
+            self.prefetchTaskValue = Task(priority: .utility) { [weak self] in
+                guard let self, !Task.isCancelled, self.diffRequest == request else { return }
+                let files = self.visibleFiles
+                guard let index = files.firstIndex(where: { $0.id == id }) else { return }
+                let area = self.area
+                let around = [index + 1, index - 1, index + 2].filter(files.indices.contains).map { files[$0] }
+                for file in around {
+                    guard !Task.isCancelled, self.diffRequest == request else { return }
+                    _ = try? await self.displayDiff(file, area: area)
+                }
             }
         }
     }

@@ -35,7 +35,7 @@ extension FolmiModel {
         if slowStatusCount >= 2, !largeRepositoryOffer { largeRepositoryOffer = true; lastSlowStatus = duration }
     }
 
-    private func updateProject(_ path: String, _ change: (inout ProjectPreferences) -> Void) {
+    func updateProject(_ path: String, _ change: (inout ProjectPreferences) -> Void) {
         if let index = projects.firstIndex(where: { $0.rootPath == path }) { change(&projects[index]) }
         if let index = preferences.projects.firstIndex(where: { $0.rootPath == path }) { change(&preferences.projects[index]) }
         scheduleSave()

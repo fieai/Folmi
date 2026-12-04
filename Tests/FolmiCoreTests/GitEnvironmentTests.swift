@@ -6,6 +6,21 @@ final class GitEnvironmentTests: XCTestCase {
         .init(stdout: Data(text.utf8), stderr: Data(error.utf8), status: status)
     }
 
+    func testGitPathLookupDoesNotWaitForXcrun() {
+        let entered = expectation(description: "lookup started")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let executable = GitExecutable {
+            entered.fulfill()
+            _ = release.wait(timeout: .now() + 2)
+            return URL(fileURLWithPath: "/developer/usr/bin/git")
+        }
+
+        XCTAssertEqual(executable.current().path, "/usr/bin/git")
+        wait(for: [entered], timeout: 2)
+        XCTAssertEqual(executable.current().path, "/usr/bin/git")
+    }
+
     func testMissingToolsNeverInvokeTheGitInstallationShim() {
         var commands: [String] = []
         let result = GitEnvironment.check { path, arguments in

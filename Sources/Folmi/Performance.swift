@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Darwin
+import FolmiCore
 import os
 
 /// Signposts for Instruments (Points of Interest / os_signpost). They cost almost nothing when nobody records, and
@@ -83,6 +84,147 @@ enum PerfLog {
     /// Set when `--perf-run` starts clicking: a launch milestone first reached after that (a reader the script opened
     /// 10 s in) measures the script's pace, not launch, so it is not logged.
     static var launchOver = false
+    static var measuringUI = false
+    static var historyInput: ((String) -> Void)?
+    struct UITrace: Sendable {
+        let name: String
+        let id: Int
+        let start: ContinuousClock.Instant
+    }
+    private struct UISample {
+        let trace: UITrace
+        let heartbeat: MainThreadHeartbeat?
+        var publishedAt: ContinuousClock.Instant?
+        var viewAt: ContinuousClock.Instant?
+    }
+    private static var uiSequence = 0
+    private static var uiSample: UISample?
+    private static var expectedRefresh: (path: String, revision: String)?
+    private static var uiFramePending = false
+    static var uiSamplePending: Bool { uiSample != nil }
+    private(set) static var editingSample: (path: String, start: ContinuousClock.Instant)?
+    private static weak var registeredEditor: EditorTextView?
+    private static var registeredEditorKey: (root: URL, column: UUID, path: String)?
+    private static var uiReaderApplied: (root: URL, column: UUID, path: String)?
+
+    static func uiReaderDidApply(root: URL, column: UUID, path: String) {
+        guard measuringUI else { return }
+        uiReaderApplied = (root, column, path)
+    }
+
+    static func hasUIReaderApplied(root: URL, column: UUID, path: String) -> Bool {
+        guard let applied = uiReaderApplied else { return false }
+        return applied.root == root && applied.column == column && applied.path == path
+    }
+
+    static func registerEditor(_ editor: EditorTextView, root: URL, column: UUID, path: String) {
+        guard measuringUI else { return }
+        registeredEditor = editor
+        registeredEditorKey = (root, column, path)
+    }
+
+    static func editorForTyping(root: URL, column: UUID, path: String) -> EditorTextView? {
+        guard let key = registeredEditorKey, key.root == root, key.column == column, key.path == path,
+              let editor = registeredEditor, editor.window != nil, !editor.isHiddenOrHasHiddenAncestor else { return nil }
+        return editor
+    }
+
+    static func beginUI(_ name: String, trackStall: Bool = false) {
+        uiSequence += 1
+        uiSample = UISample(trace: UITrace(name: name, id: uiSequence, start: .now),
+                            heartbeat: trackStall ? MainThreadHeartbeat() : nil)
+        uiFramePending = false
+    }
+
+    static func expectUIRefresh(path: String, revision: String) {
+        expectedRefresh = (path, revision)
+    }
+
+    static func matchesUIRefresh(_ snapshot: RepositorySnapshot) -> Bool {
+        guard uiSample?.trace.name == "allChanges.refreshFrame", let expectedRefresh,
+              let revision = snapshot.files.first(where: { $0.path == expectedRefresh.path })?.revision else { return false }
+        return revision != expectedRefresh.revision
+    }
+
+    static func uiTrace(for names: String...) -> UITrace? {
+        guard let trace = uiSample?.trace, names.contains(trace.name) else { return nil }
+        return trace
+    }
+
+    final class ReadProbe: Sendable {
+        private let parts = OSAllocatedUnfairLock(initialState: (git: Duration.zero, parse: Duration.zero))
+        func record(_ stage: GitRepository.ReadStage, _ elapsed: Duration) {
+            parts.withLock {
+                switch stage {
+                case .git: $0.git += elapsed
+                case .parse: $0.parse += elapsed
+                }
+            }
+        }
+        var durations: (git: Duration, parse: Duration) { parts.withLock { $0 } }
+        var reporter: GitRepository.ReadStageReporter { { [self] in record($0, $1) } }
+    }
+
+    static func uiPhase(_ trace: UITrace?, _ phase: String, since start: ContinuousClock.Instant, detail: String = "") {
+        guard let trace else { return }
+        uiPhase(trace, phase, elapsed: ContinuousClock.now - start, detail: detail)
+    }
+
+    static func uiPhase(_ trace: UITrace?, _ phase: String, elapsed: Duration, detail: String = "") {
+        guard let trace, uiSample?.trace.id == trace.id else { return }
+        write(trace.name + ".phase." + phase, milliseconds(elapsed), detail: "sample=\(trace.id) \(detail)")
+    }
+
+    static func uiPublished(_ trace: UITrace?) {
+        guard let trace, uiSample?.trace.id == trace.id, uiSample?.publishedAt == nil else { return }
+        uiSample?.publishedAt = .now
+        uiPhase(trace, "toPublish", since: trace.start)
+    }
+
+    static func uiViewReady(_ name: String) {
+        guard let sample = uiSample, sample.trace.name == name, sample.viewAt == nil,
+              let published = sample.publishedAt else { return }
+        uiSample?.viewAt = .now
+        uiPhase(sample.trace, "publishToView", since: published)
+    }
+
+    static func uiFrame(_ name: String) {
+        guard let sample = uiSample, sample.trace.name == name, !uiFramePending else { return }
+        let trace = sample.trace
+        let queued = ContinuousClock.now
+        uiFramePending = true
+        afterFrame {
+            guard let current = uiSample, current.trace.id == trace.id else { return }
+            sample.heartbeat?.stop()
+            if let published = current.publishedAt { uiPhase(trace, "publishToFrame", since: published) }
+            if let view = current.viewAt { uiPhase(trace, "viewToFrame", since: view) }
+            if current.publishedAt != nil { uiPhase(trace, "frameQueue", since: queued) }
+            interval(name, since: trace.start, detail: "sample=\(trace.id)")
+            if let heartbeat = sample.heartbeat {
+                write("allChanges.stall", heartbeat.maximumIntervalMilliseconds, detail: "\(name) sample=\(trace.id)")
+            }
+            uiSample = nil
+            uiFramePending = false
+        }
+    }
+
+    static func cancelUI() {
+        uiSample?.heartbeat?.stop()
+        uiSample = nil
+        expectedRefresh = nil
+        editingSample = nil
+        registeredEditor = nil
+        registeredEditorKey = nil
+        uiReaderApplied = nil
+    }
+
+    static func beginEditing(_ path: String) { editingSample = (path, .now) }
+
+    static func editingFinished(_ name: String, path: String, start: ContinuousClock.Instant, workStarted: ContinuousClock.Instant? = nil) {
+        guard let sample = editingSample, sample.path == path, sample.start == start else { return }
+        interval(name, since: workStarted ?? start, detail: path)
+        editingSample = nil
+    }
 
     /// A launch milestone; only its first occurrence is logged.
     static func mark(_ name: String) {
@@ -96,10 +238,19 @@ enum PerfLog {
     }
     static func interval(_ name: String, since start: ContinuousClock.Instant, detail: String = "") {
         guard enabled else { return }
-        let elapsed = ContinuousClock.now - start
-        let ms = Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15
-        write(name, ms, detail: detail)
+        // The extra fixture runs last so the original project switch and reader samples stay comparable.
+        if measuringUI {
+            switch name {
+            case "allChanges.open", "allChanges.refreshFrame", "history.open", "history.select", "history.filter",
+                 "editor.keystroke", "editor.highlight", "reader.update": break
+            default: return
+            }
+        }
+        write(name, milliseconds(ContinuousClock.now - start), detail: detail)
         if ["reader.swift", "switch.diffFrame", "switch.refreshFrame", "switch.largeProject", "switch.hugeProject"].contains(name) { flushBodies(name) }
+    }
+    private static func milliseconds(_ elapsed: Duration) -> Double {
+        Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15
     }
     /// Roughly "on screen": two main-loop turns later, after SwiftUI has applied the change and Core Animation has
     /// committed the transaction that holds it.
@@ -190,7 +341,7 @@ enum PerfLog {
         }
     }
     static func note(_ name: String, _ detail: String) {
-        guard enabled else { return }
+        guard enabled, !measuringUI || ["error", "editor.fixture", "reader.fixture", "reader.applyFailed"].contains(name) else { return }
         write(name, 0, detail: detail.replacingOccurrences(of: "\n", with: " "))
     }
     private static func write(_ name: String, _ ms: Double, detail: String = "") {

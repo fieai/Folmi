@@ -21,6 +21,19 @@ final class MarkdownReaderTests: XCTestCase {
     }
     private func read(_ path: String) throws -> String { try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8) }
 
+    func testBlockEditsKeepUnchangedBlocksAndReplaceChangedSourceOffsets() {
+        let before = MarkdownHTML.renderBlocks("# Title\n\nFirst paragraph.\n\n- [ ] task\n\n> quote")
+        let after = MarkdownHTML.renderBlocks("# Title\n\nLonger paragraph.\n\n- [ ] task\n\n> quote")
+        XCTAssertEqual(before.count, 4)
+        XCTAssertEqual(ReaderBlockEdit.between(before, after),
+                       [ReaderBlockEdit(start: 1, removed: 2, html: after[1...2].joined())])
+        XCTAssertEqual(ReaderBlockEdit.between(before, before + ["<hr>"]),
+                       [ReaderBlockEdit(start: 4, removed: 0, html: "<hr>")])
+        XCTAssertEqual(ReaderBlockEdit.between(before, Array(before.dropLast())),
+                       [ReaderBlockEdit(start: 3, removed: 1, html: "")])
+        XCTAssertEqual(ReaderBlockEdit.between(before, before), [])
+    }
+
     func testCleanDocumentsFollowTheDiskAndDirtyOnesAreKept() throws {
         try write("a.md", "# one\n")
         try write("b.md", "# two\n")
@@ -223,6 +236,17 @@ final class MarkdownReaderTests: XCTestCase {
         let closed = try await web.evaluateJavaScript(
             "document.querySelector('#find button[data-dir=\"0\"]').click();[document.querySelectorAll('mark.find').length,document.querySelector('p').textContent].join(',')") as? String
         XCTAssertEqual(closed, "0,正文一段。")
+        _ = try await web.evaluateJavaScript("window.savedHeading=document.querySelector('h1');0")
+        let document = try XCTUnwrap(workspace.selectedDocument)
+        workspace.updateText(id: document.id, text: document.text.replacingOccurrences(of: "正文一段。", with: "正文改了一段。"))
+        var editState = ""
+        for _ in 0..<40 {
+            editState = (try await web.evaluateJavaScript(
+                "[savedHeading===document.querySelector('h1'),document.querySelector('p').textContent,document.querySelectorAll('.code .tools').length].join(',')") as? String) ?? ""
+            if editState == "true,正文改了一段。,1" { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(editState, "true,正文改了一段。,1")
         // Switching to 编辑 keeps the page loaded behind the source editor and hides it once the fade is over.
         func findText(_ view: NSView) -> NSTextView? {
             if let text = view as? NSTextView, text.isEditable { return text }
@@ -244,6 +268,67 @@ final class MarkdownReaderTests: XCTestCase {
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         XCTAssertTrue(back)
+    }
+
+    func testReaderAppliesHiddenDocumentWhenShownWithAnimationFramesSuspended() async throws {
+        _ = NSApplication.shared
+        let prepared = ReaderWebViewPool.make()
+        let web = prepared.webView
+        let coordinator = MarkdownReaderView.Coordinator()
+        prepared.messages.target = coordinator
+        web.navigationDelegate = coordinator
+        coordinator.attach(web, loaded: prepared.loaded)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 480),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = web
+        window.orderBack(nil)
+        defer { coordinator.dismantle(); window.close() }
+
+        let workspace = EditorWorkspace(root: root)
+        func reader(_ text: String, active: Bool) -> MarkdownReaderView {
+            MarkdownReaderView(workspace: workspace, documentID: "resume.md", text: text,
+                               presentation: workspace.presentation, theme: .standard,
+                               navigationRevision: 0, indexRevision: 0, active: active)
+        }
+        func eventually(_ message: String, _ ready: @MainActor () async -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(8)
+            while !(await ready()) {
+                guard ContinuousClock.now < deadline else {
+                    XCTFail(message)
+                    throw FolmiFailure(message: message)
+                }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+        }
+        let latest = "# Latest hidden text\n\nInitial paragraph."
+        try await eventually("reader template") { coordinator.loaded }
+        // Simulate an occluded page that processes DOM mutations without delivering animation frames.
+        _ = try await web.evaluateJavaScript("window.requestAnimationFrame = () => 1; 0")
+        window.orderOut(nil)
+        coordinator.update(reader("# Earlier hidden text", active: false))
+        coordinator.update(reader(latest, active: false))
+        XCTAssertEqual(coordinator.appliedRenderRevision, 0)
+
+        coordinator.update(reader(latest, active: true))
+        window.orderBack(nil)
+        try await eventually("resumed reader acknowledges its DOM") { coordinator.appliedRenderRevision > 0 }
+        let heading = try await web.evaluateJavaScript("document.querySelector('h1')?.textContent") as? String
+        XCTAssertEqual(heading, "Latest hidden text")
+
+        // An interrupted patch must not become the base of future edits.
+        _ = try await web.evaluateJavaScript("wb.patch = () => { throw new Error('interrupted patch') }; 0")
+        let applied = coordinator.appliedRenderRevision
+        window.orderOut(nil)
+        let changed = "# Latest hidden text\n\nParagraph after recovery."
+        coordinator.update(reader(changed, active: false))
+        window.orderBack(nil)
+        coordinator.update(reader(changed, active: true))
+        try await eventually("resumed reader recovers the full page after a failed patch") {
+            coordinator.appliedRenderRevision > applied
+        }
+        let paragraph = try await web.evaluateJavaScript("document.querySelector('p')?.textContent") as? String
+        XCTAssertEqual(paragraph, "Paragraph after recovery.")
     }
 
     @MainActor

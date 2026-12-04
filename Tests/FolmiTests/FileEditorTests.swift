@@ -3,6 +3,16 @@ import XCTest
 
 @MainActor
 final class FileEditorTests: XCTestCase {
+    func testLineIndexTracksUTF16EditsAndNewlines() {
+        var index = EditorLineIndex("a😀\nb\nc\n")
+        index.apply(EditorTextEdit(range: NSRange(location: 1, length: 3), replacement: "🧪\nz\n"))
+        XCTAssertEqual((0...4).map { index.offset(forLine: $0) }, [0, 4, 6, 8, 10])
+        XCTAssertEqual(index.line(at: 7), 2)
+        index.apply(EditorTextEdit(range: NSRange(location: 6, length: 2), replacement: ""))
+        XCTAssertEqual((0...3).map { index.offset(forLine: $0) }, [0, 4, 6, 8])
+        XCTAssertEqual(index.line(at: 8), 3)
+    }
+
     private var temporaryRoot: URL!
 
     override func setUpWithError() throws {

@@ -112,6 +112,15 @@ struct ReviewTally: Equatable {
 
     static func make(_ diffs: [FileDiff], ledger: ReviewLedger,
                      keys lineKeys: (FileDiff, FileDiff?) -> [Int: String] = { ReviewProgress.lineKeys($0, staged: $1) }) -> ReviewTally {
+        if ledger.keys.isEmpty {
+            // An untouched review can count changed hunks before it needs any content digests.
+            let total = diffs.reduce(0) { count, diff in
+                count + (diff.hunks.isEmpty ? 1 : diff.hunks.count { hunk in
+                    hunk.lines.contains { $0.kind == .addition || $0.kind == .deletion }
+                })
+            }
+            return ReviewTally(hunks: total, seen: 0)
+        }
         var tally = ReviewTally()
         let staged = Dictionary(diffs.filter { $0.area == .staged }.map { ($0.file.path, $0) }, uniquingKeysWith: { a, _ in a })
         for diff in diffs {

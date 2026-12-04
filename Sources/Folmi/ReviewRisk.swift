@@ -57,11 +57,20 @@ enum ReviewRiskRules {
         return risk
     }
 
-    private static var cache: [String: ReviewRisk] = [:]
+    private struct Key: Hashable {
+        let path: String
+        let area: ChangeArea
+        let code: String
+        let fingerprint: String
+        let bytes: Int
+    }
+    private static var cache: [Key: ReviewRisk] = [:]
 
     /// Path rules plus what the diff shows: secrets in added lines, tests losing lines, large deletions.
     static func assess(_ diff: FileDiff) -> ReviewRisk {
-        let key = diff.area.rawValue + ":" + diff.file.path + ":" + diff.fingerprint + ":" + String(diff.rawPatch.count)
+        let key = Key(path: diff.file.path, area: diff.area,
+                      code: diff.area == .staged ? diff.file.indexCode : diff.file.worktreeCode,
+                      fingerprint: diff.fingerprint, bytes: diff.rawPatch.utf8.count)
         if let known = cache[key] { return known }
         var risk = pathRisk(diff.file, area: diff.area)
         let counts = AllChangesNavigator.changedLines(diff)
@@ -75,10 +84,11 @@ enum ReviewRiskRules {
     }
 
     /// Riskier first; equal risk keeps the given order (stable).
-    static func ordered<T>(_ items: [T], level: (T) -> ReviewRisk.Level) -> [T] {
-        items.enumerated().sorted { a, b in
-            let la = level(a.element), lb = level(b.element)
-            return la != lb ? la > lb : a.offset < b.offset
-        }.map(\.element)
+    static func ordered<T>(_ items: [T], pin: (T) -> Bool = { _ in false }, level: (T) -> ReviewRisk.Level) -> [T] {
+        let ranked = items.enumerated().map { (index: $0.offset, item: $0.element, pinned: pin($0.element), level: level($0.element)) }
+        return ranked.sorted { a, b in
+            if a.pinned != b.pinned { return a.pinned }
+            return a.level != b.level ? a.level > b.level : a.index < b.index
+        }.map(\.item)
     }
 }

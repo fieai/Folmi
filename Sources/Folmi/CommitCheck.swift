@@ -24,6 +24,7 @@ struct CommitCheck: Equatable {
     var fingerprint = ""
     /// Every staged hunk with its line keys, to tell which of them were never seen (see `unreviewed`).
     var stagedHunks: [StagedHunk] = []
+    var stagedHunksComplete = false
     struct StagedHunk: Equatable { let path: String; let keys: [String] }
 
     /// Staged hunks that went in without being looked at, per file. Worked out against the ledger as it is now, so
@@ -91,7 +92,7 @@ extension FolmiModel {
 
     /// The check of what is staged now, labelled with `fingerprint`, the snapshot it belongs to.
     static func checkStaged(_ repository: GitRepository, root: URL, paths: [String], fingerprint: String) async throws -> CommitCheck {
-        let patch = try await repository.stagedPatch(limit: 2_000_000)
+        let patch = try await repository.stagedReviewPatch(limit: 2_000_000)
         let check = await Task.detached(priority: .userInitiated) { () -> CommitCheck in
             var sizes: [String: Int] = [:]
             for path in paths {
@@ -99,8 +100,9 @@ extension FolmiModel {
                     sizes[path] = size.intValue
                 }
             }
-            var check = CommitCheck.run(patch: patch.patch, stagedPaths: paths, sizes: sizes, fingerprint: fingerprint)
-            check.stagedHunks = ReviewProgress.stagedHunks(patch: patch.patch).map { CommitCheck.StagedHunk(path: $0.path, keys: $0.keys) }
+            var check = CommitCheck.run(patch: patch, stagedPaths: paths, sizes: sizes, fingerprint: fingerprint)
+            check.stagedHunksComplete = !patch.hasSuffix("\n…（diff 已截断）")
+            check.stagedHunks = ReviewProgress.stagedHunks(patch: patch).map { CommitCheck.StagedHunk(path: $0.path, keys: $0.keys) }
             return check
         }.value
         return check

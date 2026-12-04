@@ -13,16 +13,39 @@ struct HistoryView: View {
     @State private var branchFrom: CommitNode?
     @State private var branchName = ""
     @State private var historyQuery = ""
+    @State private var filterResult: (request: FilterRequest, commits: [CommitNode])?
     @State private var continuous = false
     @State private var diffSearchRequest = 0
 
+    private struct FilterRequest: Equatable {
+        let query: String
+        let revision: UInt64
+    }
+
+    private var filterRequest: FilterRequest? {
+        let query = historyQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard model.historySearch == nil, !query.isEmpty else { return nil }
+        return FilterRequest(query: query, revision: model.historyRevision)
+    }
+
     private var filteredHistory: [CommitNode] {
-        model.historySearch == nil ? HistoryFilter.matches(model.history, query: historyQuery) : model.history
+        guard let request = filterRequest, let filterResult, filterResult.request.revision == request.revision else { return model.history }
+        return filterResult.commits
+    }
+
+    private func filter(_ request: FilterRequest) async {
+        do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+        let commits = model.history, fields = model.historyFilterFields
+        let filtered = await Task.detached(priority: .userInitiated) {
+            HistoryFilter.matches(commits, fields: fields, query: request.query)
+        }.value
+        guard !Task.isCancelled, request == filterRequest else { return }
+        filterResult = (request, filtered)
     }
 
     var body: some View {
         VSplitView {
-            graphList.frame(minHeight: 140, idealHeight: 300)
+            graphArea.frame(minHeight: 140, idealHeight: 300)
             detail.frame(minHeight: 160)
         }
         .background(Color.theme(theme, \.card))
@@ -78,16 +101,37 @@ struct HistoryView: View {
 
     // MARK: Graph
 
+    @ViewBuilder private var graphArea: some View {
+        if branchListHidden || model.historyPath != nil {
+            graphList
+        } else {
+            HSplitView {
+                HistoryBranchList(model: model).frame(minWidth: 160, idealWidth: 230, maxWidth: 420)
+                graphList.frame(minWidth: 320)
+            }
+        }
+    }
+
     private var graphList: some View {
         let filtered = filteredHistory
         // A path filter skips commits, so the lanes would not connect: the graph is left out, as when filtering.
         let querying = model.historySearch != nil || !historyQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let filtering = querying || model.historyPath != nil
-        let lanes = min(HistoryGraphMetrics.maximumLanes, model.historyRows.map(\.width).max() ?? 1)
+        let lanes = min(HistoryGraphMetrics.maximumLanes, model.historyLaneCount)
         let graphWidth = filtering ? 0 : HistoryGraphMetrics.width(lanes: lanes)
-        let rowsByID = filtering ? [:] : Dictionary(uniqueKeysWithValues: zip(model.history.map(\.id), model.historyRows))
+        let rowsByID = filtering ? [:] : model.historyRowsByID
+        let overview = model.branchOverview
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
+                if model.historyPath == nil {
+                    Button { model.setBranchListHidden(!branchListHidden) } label: {
+                        Image(systemName: "sidebar.left").foregroundStyle(branchListHidden ? .secondary : .primary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(branchListHidden ? "显示分支列表" : "收起分支列表")
+                    .accessibilityLabel(branchListHidden ? "显示分支列表" : "收起分支列表")
+                    .accessibilityIdentifier("history-branch-list-toggle")
+                }
                 Text("\(model.history.count) 个提交").themedFont(.caption.weight(.medium), points: 10)
                 if let search = model.historySearch {
                     Text("搜索「\(search)」").themedFont(.caption, points: 10).foregroundStyle(.secondary).lineLimit(1)
@@ -96,6 +140,15 @@ struct HistoryView: View {
                 }
                 if model.historyLoading { WaitingIndicator().controlSize(.mini) }
                 Spacer()
+                if let head = model.snapshot?.head {
+                    Button { historyQuery = ""; Task { await model.revealCommit(head) } } label: {
+                        Image(systemName: "scope")
+                    }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .disabled(model.selectedCommitID == head)
+                    .help("回到当前提交")
+                    .accessibilityLabel("回到当前提交").accessibilityIdentifier("history-reveal-head")
+                }
                 if model.historyPath == nil {
                     historyScopePicker
                 } else {
@@ -122,6 +175,7 @@ struct HistoryView: View {
                     .onSubmit { model.searchHistory(historyQuery) }
                     .onChange(of: historyQuery) { _, query in
                         if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { model.searchHistory("") }
+                        PerfLog.uiFrame("history.filter")
                     }
                     .accessibilityLabel("筛选提交历史").accessibilityIdentifier("history-filter")
                 if !historyQuery.isEmpty {
@@ -145,7 +199,8 @@ struct HistoryView: View {
                             ForEach(filtered) { commit in
                                 HistoryRow(commit: commit, row: filtering ? nil : rowsByID[commit.id],
                                            graphWidth: graphWidth, isHead: commit.id == model.snapshot?.head,
-                                           selected: commit.id == model.selectedCommitID)
+                                           selected: commit.id == model.selectedCommitID,
+                                           labels: commit.refs.isEmpty ? [] : HistoryRefLabel.labels(commit.refs, overview: overview))
                                     .id(commit.id)
                                     .contentShape(Rectangle())
                                     .onTapGesture {
@@ -159,8 +214,10 @@ struct HistoryView: View {
                             }
                         }
                     }
-                    .onChange(of: model.selectedCommitID) { _, id in
+                    .onChange(of: model.selectedCommitID) { previous, id in
                         guard let id else { return }
+                        // The graph already opens at its first row. Asking the lazy stack to find it forces another layout.
+                        if previous == nil, id == filtered.first?.id { return }
                         proxy.scrollTo(id)
                     }
                 }
@@ -185,18 +242,39 @@ struct HistoryView: View {
             }
             return .handled
         }
-        .onAppear { focused = true; historyQuery = model.historySearch ?? "" }
+        .onAppear {
+            focused = true; historyQuery = model.historySearch ?? ""
+            if PerfLog.measuringUI { PerfLog.historyInput = { historyQuery = $0 } }
+        }
+        .onDisappear { if PerfLog.measuringUI { PerfLog.historyInput = nil } }
+        .task(id: filterRequest) {
+            if let request = filterRequest { await filter(request) }
+            else { filterResult = nil }
+        }
+        .onChange(of: !model.history.isEmpty, initial: true) { _, ready in
+            if ready {
+                PerfLog.uiViewReady("history.open")
+                PerfLog.uiFrame("history.open")
+            }
+        }
+        .onChange(of: model.selectedCommitID) { _, id in
+            if id != nil { PerfLog.uiFrame("history.select") }
+        }
         .onChange(of: model.repositoryURL) { _, _ in historyQuery = "" }
         .onChange(of: model.historyPath) { _, path in if path != nil { historyQuery = model.historySearch ?? "" } }
     }
 
     private var historyScopePicker: some View {
-        ThemedSegmented(options: [(true, "全部分支"), (false, "只看当前分支")],
-                        selection: Binding(get: { model.historyScope == .allBranches },
-                                           set: { model.setHistoryScope($0 ? .allBranches : .currentBranch) }))
+        let custom = model.historyMode == .custom ? "自选 \(model.shownHistoryRefs.count)" : "自选"
+        return ThemedSegmented(options: [(HistoryBranchMode.focus, "当前"), (.all, "全部"), (.custom, custom)],
+                               selection: Binding(get: { model.historyMode }, set: { model.setHistoryMode($0) }))
             .controlSize(.small)
-            .help("全部分支包含本地分支、远端分支和标签。")
+            .help("当前：当前分支、它的远端分支和要合入的主干。全部：所有本地分支、远端分支和标签。自选：在分支列表里勾选的分支。")
             .accessibilityIdentifier("history-scope")
+    }
+
+    private var branchListHidden: Bool {
+        model.repositoryURL.flatMap { model.savedProject($0.path) }?.historyBranchListHidden ?? false
     }
 
     private func historyEmptyMessage(querying: Bool) -> String {
@@ -353,13 +431,14 @@ private struct HistoryRow: View {
     let graphWidth: CGFloat
     let isHead: Bool
     let selected: Bool
+    let labels: [HistoryRefLabel]
 
     var body: some View {
         HStack(spacing: 8) {
             CommitGraphCell(row: row, isHead: isHead, isMerge: commit.isMerge)
                 .frame(width: graphWidth, height: HistoryGraphMetrics.rowHeight)
                 .clipped()
-            ForEach(commit.refs, id: \.self) { ref in RefBadge(ref: ref) }
+            ForEach(labels, id: \.self) { label in RefBadge(label: label) }
             Text(commit.subject).themedFont(.system(size: 12), points: 12).lineLimit(1).truncationMode(.tail)
                 .fontWeight(isHead ? .semibold : .regular)
                 .foregroundStyle(commit.isMerge ? .secondary : .primary)
@@ -418,26 +497,6 @@ private struct CommitGraphCell: View {
                 context.stroke(ring, with: .color(color.opacity(0.6)), lineWidth: 1.5)
             }
         }
-    }
-}
-
-private struct RefBadge: View {
-    let ref: String
-    var body: some View {
-        let isHead = ref.hasPrefix("HEAD")
-        let isTag = ref.hasPrefix("tag: ")
-        let isRemote = !isHead && !isTag && ref.contains("/")
-        let label = isTag ? String(ref.dropFirst(5)) : ref.replacingOccurrences(of: "HEAD -> ", with: "")
-        let color: Color = isHead ? .accentColor : (isTag ? .yellow : (isRemote ? .purple : .green))
-        HStack(spacing: 3) {
-            Image(systemName: isTag ? "tag" : (isRemote ? "cloud" : "arrow.triangle.branch")).font(.system(size: 8, weight: .semibold))
-            Text(label).themedFont(.caption2.weight(isHead ? .semibold : .medium), points: 10).lineLimit(1)
-        }
-        .padding(.horizontal, 5).padding(.vertical, 1)
-        .background(color.opacity(isHead ? 0.25 : 0.14), in: RoundedRectangle(cornerRadius: 4))
-        .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(color.opacity(isHead ? 0.6 : 0), lineWidth: 1))
-        .help(ref)
-        .fixedSize()
     }
 }
 

@@ -6,8 +6,11 @@ import SwiftUI
 /// The 历史 page: the commit graph, a commit's files and diffs, and actions on commits.
 extension FolmiModel {
     /// Reads the graph; keeps the selected commit when it is still listed, otherwise selects HEAD.
-    func loadHistory() async {
+    func loadHistory(appending: Bool = false) async {
         guard let repository, let root = repositoryURL else { return }
+        let trace = PerfLog.uiTrace(for: "history.open")
+        let probe = trace.map { _ in PerfLog.ReadProbe() }
+        let readStarted = ContinuousClock.now
         let request = UUID()
         historyRequest = request
         historyLoading = true
@@ -15,24 +18,181 @@ extension FolmiModel {
         do {
             let requestedLimit = historyRequestedLimit
             let path = historyPath, scope = historyScope, search = historySearch
-            let loaded = try await repository.history(limit: requestedLimit + 1, path: path, scope: scope, search: search)
-            let commits = Array(loaded.prefix(requestedLimit))
-            let rows = path != nil || search != nil ? [] : await Task.detached(priority: .userInitiated) { CommitGraph.layout(commits) }.value
+            let hasHead: Bool? = snapshot?.head == nil ? nil : true
+            let needsOverview: Bool
+            switch scope {
+            case .focus, .refs: needsOverview = path == nil
+            case .currentBranch, .allBranches: needsOverview = false
+            }
+            let loadedAndOverview: ([CommitNode], BranchOverview)
+            var offset = appending ? history.count : 0
+            if needsOverview {
+                let overview = try await historyOverview(repository, trace: trace)
+                if overview != branchOverview { offset = 0 }
+                let loaded = try await repository.history(limit: requestedLimit - offset + 1 + (offset > 0 ? 1 : 0),
+                                                          path: path, scope: scope, search: search, skip: max(0, offset - 1),
+                                                          overview: overview, hasHead: hasHead, report: probe?.reporter)
+                loadedAndOverview = (loaded, overview)
+            } else {
+                async let readOverview = historyOverview(repository, trace: trace)
+                let loaded = try await repository.history(limit: requestedLimit - offset + 1 + (offset > 0 ? 1 : 0),
+                                                          path: path, scope: scope, search: search, skip: max(0, offset - 1),
+                                                          hasHead: hasHead, report: probe?.reporter)
+                loadedAndOverview = (loaded, (try? await readOverview) ?? branchOverview)
+            }
+            var loaded = loadedAndOverview.0
+            let overview = loadedAndOverview.1
+            if offset > 0 {
+                if loaded.first?.id != history.last?.id || overview != branchOverview {
+                    offset = 0
+                    loaded = try await repository.history(limit: requestedLimit + 1, path: path, scope: scope, search: search,
+                                                          overview: overview, hasHead: hasHead, report: probe?.reporter)
+                } else {
+                    loaded.removeFirst()
+                }
+            }
+            if let timing = probe?.durations {
+                PerfLog.uiPhase(trace, "gitLog", elapsed: timing.git)
+                PerfLog.uiPhase(trace, "logParse", elapsed: timing.parse)
+                PerfLog.uiPhase(trace, "repositoryRead", since: readStarted, detail: "commits=\(loaded.count) refs=\(overview.refs.count)")
+            }
+            let page = Array(loaded.prefix(requestedLimit - offset))
+            let seed = offset == 0 ? CommitGraph.Layout() : historyLayout
+            let (layout, rows, lanes, fields, graphTime, indexTime) = await Task.detached(priority: .userInitiated) {
+                let start = ContinuousClock.now
+                var layout = seed
+                let rows = path != nil || search != nil ? [] : layout.append(page)
+                let rowIndex = Dictionary(uniqueKeysWithValues: zip(page.map(\.id), rows))
+                let lanes = rows.lazy.map(\.width).max() ?? 1
+                let indexed = ContinuousClock.now
+                let fields = page.map(HistoryFilter.Fields.init)
+                return (layout, rowIndex, lanes, fields, indexed - start, ContinuousClock.now - indexed)
+            }.value
             guard historyRequest == request, repositoryURL == root, historyPath == path, historyScope == scope, historySearch == search else { return }
-            history = commits; historyRows = rows
-            historyHasMore = loaded.count > requestedLimit
+            PerfLog.uiPhase(trace, "graphLayout", elapsed: graphTime)
+            PerfLog.uiPhase(trace, "searchIndex", elapsed: indexTime)
+            PerfLog.uiPublished(trace)
+            if offset == 0 {
+                history = page
+                historyRowsByID = rows; historyLaneCount = lanes
+                historyFilterFields = fields
+            } else {
+                history.append(contentsOf: page)
+                historyRowsByID.merge(rows) { _, new in new }
+                historyLaneCount = max(historyLaneCount, lanes)
+                historyFilterFields.append(contentsOf: fields)
+            }
+            historyRevision &+= 1
+            historyLayout = layout
+            let refsChanged = overview != branchOverview
+            if refsChanged {
+                branchOverview = overview
+                historyAbilities.removeAll()
+            }
+            historyHasMore = loaded.count > page.count
+            let commits = history
             let keep = selectedCommitID.flatMap { id in commits.contains { $0.id == id } ? id : nil }
             if let target = keep ?? commits.first(where: { $0.id == snapshot?.head })?.id ?? commits.first?.id {
-                if target != selectedCommitID || commitDetail == nil { await selectCommit(target) }
+                if target != selectedCommitID || commitDetail == nil || refsChanged {
+                    let detailsStarted = ContinuousClock.now
+                    await selectCommit(target, debounce: false)
+                    PerfLog.uiPhase(trace, "selectedDetail", since: detailsStarted)
+                }
             } else { selectedCommitID = nil; commitDetail = nil; selectedCommitFile = nil; commitFileDiff = nil }
         } catch { if historyRequest == request { report(error, title: "读取提交历史失败") } }
     }
 
-    func setHistoryScope(_ scope: GitRepository.HistoryScope) {
+    private func historyOverview(_ repository: GitRepository, trace: PerfLog.UITrace?) async throws -> BranchOverview {
+        let start = ContinuousClock.now
+        defer { PerfLog.uiPhase(trace, "branchOverview", since: start) }
+        return try await repository.branchOverview()
+    }
+
+    func setHistoryScope(_ scope: GitRepository.HistoryScope, reload: Bool = true) {
         guard scope != historyScope else { return }
         historyScope = scope
         historyRequestedLimit = Self.historyLimit
-        Task { await loadHistory() }
+        if let root = repositoryURL?.path {
+            updateProject(root) { project in
+                project.historyMode = HistoryBranchMode(scope).rawValue
+                if case .refs(let refs) = scope { project.historyRefs = refs }
+            }
+        }
+        if reload { Task { await loadHistory() } }
+    }
+
+    var historyMode: HistoryBranchMode { HistoryBranchMode(historyScope) }
+
+    /// 自选 starts from the branches picked last time, or from what is on screen now.
+    func setHistoryMode(_ mode: HistoryBranchMode) {
+        switch mode {
+        case .focus: setHistoryScope(.focus)
+        case .all: setHistoryScope(.allBranches)
+        case .custom:
+            let saved = repositoryURL.flatMap { savedProject($0.path) }?.historyRefs ?? []
+            let known = Set(branchOverview.refs.map(\.ref))
+            let kept = saved.filter(known.contains)
+            setHistoryScope(.refs(kept.isEmpty ? orderedRefs(shownHistoryRefs) : kept))
+        }
+    }
+
+    /// The refs whose commits the graph shows (HEAD is always in the 当前 and 全部 views as well).
+    var shownHistoryRefs: Set<String> {
+        switch historyScope {
+        case .allBranches: return Set(branchOverview.refs.map(\.ref))
+        case .currentBranch: return Set([branchOverview.current].compactMap { $0 })
+        case .focus: return Set(branchOverview.focus)
+        case .refs(let refs): return Set(refs)
+        }
+    }
+
+    /// Adds a branch to the graph or takes it out; the view becomes 自选.
+    func toggleHistoryRef(_ ref: String) {
+        var shown = shownHistoryRefs
+        if shown.contains(ref) { shown.remove(ref) } else { shown.insert(ref) }
+        setHistoryScope(.refs(orderedRefs(shown)))
+    }
+
+    func showOnlyHistoryRef(_ ref: String) { setHistoryScope(.refs([ref])) }
+
+    /// Selects the commit a branch or tag points to, putting the branch in the graph first when it is not shown.
+    func revealHistoryRef(_ ref: String) {
+        guard let target = branchOverview.ref(ref) else { return }
+        var reload = false
+        if historyScope != .allBranches, !shownHistoryRefs.contains(ref) {
+            var shown = shownHistoryRefs
+            shown.insert(ref)
+            setHistoryScope(.refs(orderedRefs(shown)), reload: false)
+            reload = true
+        }
+        Task {
+            if reload { await loadHistory() }
+            await revealCommit(target.commit)
+        }
+    }
+
+    /// Selects a commit, loading more history until it is listed (up to a few thousand commits).
+    func revealCommit(_ id: String) async {
+        for _ in 0..<20 {
+            while historyLoading { try? await Task.sleep(nanoseconds: 30_000_000) }
+            if history.contains(where: { $0.id == id }) || !historyHasMore { break }
+            await loadMoreHistory()
+        }
+        guard history.contains(where: { $0.id == id }) else {
+            report(FolmiFailure(message: "这个提交太早了，已加载的记录里还没有它。"), title: "没有找到提交")
+            return
+        }
+        await selectCommit(id)
+    }
+
+    /// In the branch list's order, so the saved list reads the same each time.
+    private func orderedRefs(_ refs: Set<String>) -> [String] {
+        branchOverview.refs.map(\.ref).filter(refs.contains)
+    }
+
+    func setBranchListHidden(_ hidden: Bool) {
+        guard let root = repositoryURL?.path else { return }
+        updateProject(root) { $0.historyBranchListHidden = hidden }
     }
 
     func searchHistory(_ query: String) {
@@ -48,11 +208,11 @@ extension FolmiModel {
     func loadMoreHistory() async {
         guard !historyLoading, historyHasMore else { return }
         historyRequestedLimit += Self.historyLimit
-        await loadHistory()
+        await loadHistory(appending: true)
     }
 
     /// Shows a commit's message and files, and the diff of its first file (or the file that was open, if it is there).
-    func selectCommit(_ id: String) async {
+    func selectCommit(_ id: String, debounce: Bool = true) async {
         guard let repository, let root = repositoryURL else { return }
         let request = UUID()
         commitRequest = request
@@ -60,19 +220,42 @@ extension FolmiModel {
         selectedCommitID = id
         do {
             let comparing = compareBaseID.flatMap { $0 == id ? nil : $0 }
+            let key = (comparing ?? "") + "\0" + id
+            let head = snapshot?.head, remotes = snapshot?.remoteBranches
+            if historyAbilityHead != head || historyAbilityRemotes != remotes {
+                historyAbilities.removeAll()
+                historyAbilityHead = head
+                historyAbilityRemotes = remotes
+            }
+            if debounce && (commitDetails[key] == nil || historyAbilities[id] == nil) {
+                try await Task.sleep(for: .milliseconds(80))
+                guard commitRequest == request, self.repository === repository else { return }
+            }
+            async let pendingAbilities: GitRepository.CommitAbilities? = if let cached = historyAbilities[id] {
+                cached
+            } else {
+                try? await repository.abilities(of: id)
+            }
             let detail: CommitDetail
-            if let comparing { detail = try await repository.compareDetail(base: comparing, target: id) }
+            if let cached = commitDetails[key] { detail = cached }
+            else if let comparing { detail = try await repository.compareDetail(base: comparing, target: id) }
             else { detail = try await repository.commitDetail(id) }
-            let abilities = try? await repository.abilities(of: id)
+            let abilities = await pendingAbilities
             guard commitRequest == request, repositoryURL == root else { return }
-            commitDetail = detail
+            if commitDetails.count >= 128, let victim = commitDetails.keys.first { commitDetails.removeValue(forKey: victim) }
+            commitDetails[key] = detail
+            if snapshot?.head == head, snapshot?.remoteBranches == remotes {
+                if historyAbilities.count >= 128, let victim = historyAbilities.keys.first { historyAbilities.removeValue(forKey: victim) }
+                historyAbilities[id] = abilities
+            }
             selectedCommitAbilities = abilities
+            commitDetail = detail
             // Filtered to one file: open that file in each commit (under its old name too, when it was renamed later).
             let file = historyPath.flatMap { path in detail.files.first { $0.path == path } }
                 ?? detail.files.first { $0.path == previousFile } ?? detail.files.first
             selectedCommitFile = file?.path
             commitFileDiff = nil
-            if let file { await loadCommitFile(file, request: request) }
+            if let file { await loadCommitFile(file, request: request, detail: detail) }
         } catch { if commitRequest == request { report(error, title: "读取提交失败") } }
     }
 
@@ -81,13 +264,13 @@ extension FolmiModel {
         let request = UUID()
         commitRequest = request
         selectedCommitFile = file.path
-        Task { await loadCommitFile(file, request: request, commit: detail.id) }
+        Task { await loadCommitFile(file, request: request, detail: detail) }
     }
 
-    func loadCommitFile(_ file: CommitFileChange, request: UUID, commit: String? = nil) async {
-        guard let repository, let id = commit ?? commitDetail?.id else { return }
+    func loadCommitFile(_ file: CommitFileChange, request: UUID, detail: CommitDetail) async {
+        guard let repository, commitRequest == request else { return }
         do {
-            let diff = try await HistoryDiffScope(commit: id, base: compareBaseID).diff(file, in: repository)
+            let diff = try await repository.commitDiff(detail, file: file)
             guard commitRequest == request else { return }
             commitFileDiff = diff
         } catch { if commitRequest == request { report(error, title: "读取提交差异失败") } }
@@ -202,5 +385,26 @@ extension FolmiModel {
         guard commits[next].id != selectedCommitID else { return }
         let id = commits[next].id
         Task { await selectCommit(id) }
+    }
+}
+
+/// Which branches the history graph shows: 当前, 全部 or 自选.
+enum HistoryBranchMode: String, CaseIterable {
+    case focus, all, custom
+
+    init(_ scope: GitRepository.HistoryScope) {
+        switch scope {
+        case .allBranches: self = .all
+        case .focus, .currentBranch: self = .focus
+        case .refs: self = .custom
+        }
+    }
+
+    static func scope(saved: String?, refs: [String]) -> GitRepository.HistoryScope {
+        switch HistoryBranchMode(rawValue: saved ?? "") {
+        case .all: return .allBranches
+        case .custom where !refs.isEmpty: return .refs(refs)
+        default: return .focus
+        }
     }
 }

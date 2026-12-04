@@ -13,9 +13,9 @@ extension FolmiModel {
     }
 
     func captureProjectState() {
-        if let snapshot, snapshot.fingerprint != savedSnapshotFingerprint {
-            savedSnapshotFingerprint = snapshot.fingerprint
-            SnapshotCache.save(snapshot)
+        if let snapshot, snapshot.fingerprint != savedSnapshotFingerprints[snapshot.root] {
+            savedSnapshotFingerprints[snapshot.root] = snapshot.fingerprint
+            SnapshotCache.scheduleSave(snapshot, appDirectory: store.url.deletingLastPathComponent())
         }
         var saved = projects
         for index in saved.indices {
@@ -125,6 +125,19 @@ extension FolmiModel {
         if preferencesStatus != "已保存个人配置" { preferencesStatus = "已保存个人配置" }
     }
 
+    func savePreferencesForProjectSwitch() async throws {
+        saveTask?.cancel(); saveTask = nil; saveDeadline = nil
+        let start = ContinuousClock.now
+        captureProjectState()
+        PerfLog.interval("project.capturePreferences", since: start)
+        let preferences = self.preferences, store = self.store
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            // A slow settings fsync must still finish before the switch proceeds, but need not hold up the window.
+            Self.preferenceWrites.async(qos: .userInitiated) { continuation.resume(with: Result { try store.save(preferences) }) }
+        }
+        if preferencesStatus != "已保存个人配置" { preferencesStatus = "已保存个人配置" }
+    }
+
     func prepareToQuit() -> Bool {
         if busy { let alert = NSAlert(); alert.messageText = "操作正在执行，请完成后再退出。"; alert.runModal(); return false }
         if editors.values.contains(where: \.hasUnsavedChanges) {
@@ -139,6 +152,7 @@ extension FolmiModel {
         if keepTerminalsRunning { showTerminalQuitNoticeIfNeeded() }
         do {
             try savePreferencesNow()
+            SnapshotCache.finishWrites()
             if !keepTerminalsRunning { try terminalService?.shutdown() }
         } catch {
             if case PTYProtocol.Failure.incompatible = error { reportTerminalServiceIssue(error) }

@@ -241,21 +241,47 @@ extension FolmiModel {
         readHookErrors()
         readCommentReplies()
         guard let root = repositoryURL, let gitDir = aiGitDir else { return }
+        let offset = aiEventOffsets[root.path] ?? 0
+        if let read = Self.readAIEventLog(gitDir: gitDir, offset: offset) { applyAIEvents(read, root: root, gitDir: gitDir) }
+    }
+
+    func readAIEventsInBackground() async {
+        readHookErrors()
+        readCommentReplies()
+        guard let root = repositoryURL, let gitDir = aiGitDir else { return }
+        let offset = aiEventOffsets[root.path] ?? 0
+        let read = await Task.detached(priority: .utility) { Self.readAIEventLog(gitDir: gitDir, offset: offset) }.value
+        guard let read, repositoryURL == root, (aiEventOffsets[root.path] ?? 0) == offset else { return }
+        applyAIEvents(read, root: root, gitDir: gitDir)
+    }
+
+    private struct AIEventRead: Sendable {
+        let reset: Bool
+        let end: UInt64
+        let events: [AIEvent]
+    }
+
+    nonisolated private static func readAIEventLog(gitDir: URL, offset: UInt64) -> AIEventRead? {
         let url = AIEventStore.events(gitDir: gitDir)
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
-        let key = root.path
-        var offset = aiEventOffsets[key] ?? 0
-        let size = (try? handle.seekToEnd()) ?? 0
-        if size < offset { offset = 0; aiBatchStore[key] = [] }
-        guard size > offset else { return }
-        // At most the last 4 MiB on first read: older turns are not worth showing (a cut first line is skipped).
-        let start = offset == 0 && size > 4 * 1024 * 1024 ? size - 4 * 1024 * 1024 : offset
+        guard let size = try? handle.seekToEnd() else { return nil }
+        let reset = size < offset
+        let startOffset = reset ? 0 : offset
+        guard size > startOffset else { return reset ? AIEventRead(reset: true, end: 0, events: []) : nil }
+        // At most the last 4 MiB on first read; the parser skips a partial first record.
+        let start = startOffset == 0 && size > 4 * 1024 * 1024 ? size - 4 * 1024 * 1024 : startOffset
         try? handle.seek(toOffset: start)
-        guard let data = try? handle.readToEnd() else { return }
+        guard let data = try? handle.readToEnd() else { return nil }
         let parsed = AIEventStore.parse(data)
-        aiEventOffsets[key] = start + UInt64(parsed.consumed)
-        let turnEvents = parsed.events.filter { $0.kind != .waiting }
+        return AIEventRead(reset: reset, end: start + UInt64(parsed.consumed), events: parsed.events.filter { $0.kind != .waiting })
+    }
+
+    private func applyAIEvents(_ read: AIEventRead, root: URL, gitDir: URL) {
+        let key = root.path
+        if read.reset { aiBatchStore[key] = [] }
+        aiEventOffsets[key] = read.end
+        let turnEvents = read.events
         guard !turnEvents.isEmpty else { return }
         var batches = aiBatchStore[key] ?? []
         var finished: [(id: String, at: Double)] = []
@@ -436,11 +462,7 @@ extension FolmiModel {
     }
 
     /// 全部改动 as the page shows it: everything, or only the files the filtered turn touched.
-    var visibleAllChanges: [FileDiff] {
-        guard let id = turnFilter, let turn = aiBatches.first(where: { $0.id == id }) else { return allChanges }
-        let paths = Set(turn.paths)
-        return allChanges.filter { paths.contains($0.file.path) }
-    }
+    var visibleAllChanges: [FileDiff] { visibleAllChangesPage.diffs }
 
     /// Whether a turn after `id` edited `path` as well: then the file's diff mixes both turns.
     func laterTurnTouched(_ path: String, after id: String) -> Bool {
@@ -488,16 +510,48 @@ extension FolmiModel {
 extension FolmiModel {
     /// "Claude 改完了 … · 5 处等你验收": what is waiting, said once when a project opens.
     func prepareOpeningBanner() async {
-        guard let root = repositoryURL, let files = snapshot?.files, !files.isEmpty else { openingBanner = nil; return }
+        guard let repository, let snapshot, !snapshot.files.isEmpty else { openingBanner = nil; return }
+        let files = snapshot.files
         // Counting hunks reads every diff; a big change set is only counted by files so opening stays quick.
         guard files.count <= 60 else {
             openingBanner = aiBatches.last(where: { $0.stopped != nil && !$0.undone && !$0.paths.isEmpty }).map { "\($0.agentTitle) 改完了\($0.label) · \(files.count) 个文件等你验收" }
                 ?? "\(files.count) 个文件有改动"
             return
         }
-        if allChanges.isEmpty { await loadAllChanges() }
-        guard repositoryURL == root else { return }
-        let tally = reviewTally
+        let tally: ReviewTally
+        if allChanges.isEmpty {
+            let fingerprint = snapshot.fingerprint
+            var diffs: [FileDiff] = []
+            func misses(_ files: [FileChange], in area: ChangeArea) -> [FileChange] {
+                files.filter { file in
+                    if let diff = cachedDiff(file, area: area) {
+                        diffs.append(diff)
+                        return false
+                    }
+                    return true
+                }
+            }
+            let staged = misses(files.filter(\.hasStaged), in: .staged)
+            let working = misses(files.filter(\.hasWorking), in: .working)
+            // Keep the tally's batched reads available to the next file selection.
+            let started = ContinuousClock.now
+            async let readStaged = staged.isEmpty ? [:] : (try? await repository.diffs(for: staged, area: .staged, snapshotFingerprint: fingerprint)) ?? [:]
+            async let readWorking = working.isEmpty ? [:] : (try? await repository.diffs(for: working, area: .working, snapshotFingerprint: fingerprint)) ?? [:]
+            let (loadedStaged, loadedWorking) = await (readStaged, readWorking)
+            PerfLog.interval("diff.openingBatch", since: started, detail: String(staged.count + working.count))
+            guard self.repository === repository, self.snapshot?.fingerprint == fingerprint else { return }
+            for diff in Array(loadedStaged.values) + Array(loadedWorking.values) {
+                storeDiff(diff, fingerprint: fingerprint)
+                diffs.append(diff)
+            }
+            let ledger = reviewLedger
+            tally = await Task.detached(priority: .utility) { [diffs] in ReviewTally.make(diffs, ledger: ledger) }.value
+            guard self.repository === repository, self.snapshot?.fingerprint == snapshot.fingerprint else { return }
+            if allChanges.isEmpty { openingReviewTally = tally }
+        } else {
+            tally = reviewTally
+        }
+        guard content != .allChanges || !allChanges.isEmpty else { return }
         guard tally.remaining > 0 else { openingBanner = nil; return }
         // Where things were left: what waits for review, plus commits made but not pushed yet.
         let unpushed = unpushedCount

@@ -8,6 +8,19 @@ public struct FileChange: Identifiable, Hashable, Sendable, Codable {
     public let indexCode: String
     public let worktreeCode: String
     private let submodule: Bool?
+    /// Porcelain entry and on-disk identity. Older cached snapshots have no file revision.
+    public internal(set) var revision: String?
+    // FileChange equality describes Git status. Display caches compare revision separately.
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.path == rhs.path && lhs.originalPath == rhs.originalPath && lhs.indexCode == rhs.indexCode
+            && lhs.worktreeCode == rhs.worktreeCode && lhs.submodule == rhs.submodule
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(path); hasher.combine(originalPath); hasher.combine(indexCode)
+        hasher.combine(worktreeCode); hasher.combine(submodule)
+    }
+
     public var id: String { path }
     public var hasStaged: Bool { ![".", " ", "?"].contains(indexCode) }
     public var hasWorking: Bool { isUntracked || ![".", " "].contains(worktreeCode) }
@@ -144,6 +157,8 @@ public struct FileDiff: Sendable {
     public let rawPatch: String
     public let hunks: [DiffHunk]
     public let fingerprint: String
+    /// The repository state used for write validation. The display fingerprint only identifies this file.
+    public internal(set) var snapshotFingerprint: String?
     public let isPartialSupported: Bool
     public let notice: String?
     /// Where the whole file before and after the change can be read, so a picture or a Word file with no text diff
@@ -153,6 +168,11 @@ public struct FileDiff: Sendable {
                 notice: String?, versions: FileVersions? = nil) {
         self.file = file; self.area = area; self.rawPatch = rawPatch; self.hunks = hunks; self.fingerprint = fingerprint; self.isPartialSupported = isPartialSupported; self.notice = notice
         self.versions = versions
+    }
+    public func bound(to snapshotFingerprint: String) -> Self {
+        var diff = self
+        diff.snapshotFingerprint = snapshotFingerprint
+        return diff
     }
     /// Git found no text to compare: a binary file, or a new file that is not UTF-8 text.
     public var isBinary: Bool {

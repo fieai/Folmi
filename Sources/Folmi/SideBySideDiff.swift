@@ -59,17 +59,38 @@ enum SideBySideDisplayBudget {
         }
     }
 
-    @MainActor private static var cache: [String: Plan] = [:]
-    @MainActor private static var cacheOrder: [String] = []
+    private struct CachedPlan {
+        let plan: Plan
+        let bytes: Int
+        var lastUse: UInt64
+    }
+    @MainActor private static var cache: [String: CachedPlan] = [:]
+    @MainActor private static var cacheBytes = 0
+    @MainActor private static var cacheClock: UInt64 = 0
+    private static let cacheByteLimit = 48 * 1024 * 1024
 
     /// The view re-renders on every selection click; aligning a large hunk again each time would stall it.
     @MainActor static func cachedPlan(for diff: FileDiff) -> Plan {
         let key = diff.area.rawValue + "\0" + diff.file.path + "\0" + diff.fingerprint
-        if let plan = cache[key] { return plan }
+        cacheClock &+= 1
+        if let cached = cache[key] {
+            cache[key]?.lastUse = cacheClock
+            return cached.plan
+        }
         let plan = plan(for: diff)
-        cache[key] = plan
-        cacheOrder.append(key)
-        if cacheOrder.count > 64 { cache[cacheOrder.removeFirst()] = nil }
+        // Sections keep their source hunk alongside the aligned rows, even for a shortened preview.
+        let sourceLines = plan.sections.reduce(0) { $0 + $1.hunk.lines.count }
+        let bytes = plan.displayedRowCount * MemoryLayout<AlignedDiffRow>.stride +
+            sourceLines * MemoryLayout<DiffLine>.stride + plan.sections.count * MemoryLayout<HunkSection>.stride +
+            diff.rawPatch.utf8.count + plan.fallbackText.utf8.count
+        guard bytes <= cacheByteLimit else { return plan }
+        while cache.count >= FolmiModel.allChangesFileLimit + 20 || cacheBytes + bytes > cacheByteLimit {
+            guard let oldest = cache.min(by: { $0.value.lastUse < $1.value.lastUse }) else { break }
+            cacheBytes -= oldest.value.bytes
+            cache.removeValue(forKey: oldest.key)
+        }
+        cache[key] = CachedPlan(plan: plan, bytes: bytes, lastUse: cacheClock)
+        cacheBytes += bytes
         return plan
     }
 

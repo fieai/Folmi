@@ -14,6 +14,7 @@ work="$(cd "$(mktemp -d -t folmi-perf)" && pwd -P)"
 repo="$work/repository"
 large_repo="$work/large-repository"
 huge_repo="$work/huge-repository"
+ui_repo="$work/ui-repository"
 
 git clone --quiet --local --no-hardlinks "$source_repo" "$repo"
 # A review-sized change set: edits in a few Markdown files, one large document added, one file deleted.
@@ -39,6 +40,58 @@ for root_path, subfolders in zip(sys.argv[1:], (1, 4)):
             directory.mkdir(parents=True)
             for file in range(100):
                 (directory / f"file-{file:03}.txt").write_text("perf\n")
+PY
+
+git init --quiet "$ui_repo"
+python3 - "$ui_repo" <<'PY'
+import pathlib, subprocess, sys
+
+root = pathlib.Path(sys.argv[1])
+
+def data(value):
+    encoded = value.encode()
+    return f"data {len(encoded)}\n".encode() + encoded + b"\n"
+
+files = {
+    f"changes/sample-{index:03}.txt": "".join(f"line {line}\n" for line in range(1, 501))
+    for index in range(300)
+}
+files["large.md"] = "# Benchmark\n\n" + "\n\n".join(
+    f"## Section {index}\n\nA **bold** passage with `inline code` and [a link](section.md).\n\n- One item\n- Another item"
+    for index in range(600)
+) + "\n"
+files["large.swift"] = "".join(f"let v{index} = \"value\" // example\n" for index in range(3600))
+with subprocess.Popen(["git", "fast-import", "--quiet"], cwd=root, stdin=subprocess.PIPE) as process:
+    stream = process.stdin
+    for index in range(2400):
+        stream.write(f"commit refs/heads/perf\nmark :{index + 1}\ncommitter Perf <perf@localhost> {1_700_000_000 + index} +0000\n".encode())
+        subject = ("Benchmark Markdown", "Benchmark history", "Build UI", "Baseline review")[index % 4]
+        stream.write(data(f"{subject} {index:04}"))
+        if index == 0:
+            for path, content in files.items():
+                stream.write(f"M 100644 inline {path}\n".encode())
+                stream.write(data(content))
+        stream.write(b"M 100644 inline history.txt\n")
+        stream.write(data(f"Revision {index}\n"))
+        stream.write(b"\n")
+    for index in range(40):
+        for prefix in ("heads", "remotes/origin", "remotes/upstream"):
+            stream.write(f"reset refs/{prefix}/topic-{index:02}\nfrom :{2390 - index * 37}\n\n".encode())
+    stream.close()
+    if process.wait():
+        sys.exit(process.returncode)
+subprocess.run(["git", "checkout", "--quiet", "perf"], cwd=root, check=True)
+for path in ("large.md", "large.swift"):
+    subprocess.run(["git", "ls-files", "--error-unmatch", "--", path], cwd=root, check=True, stdout=subprocess.DEVNULL)
+    if (root / path).read_text() != files[path]:
+        sys.exit(f"Unexpected editor fixture: {root / path}")
+for remote in ("origin", "upstream"):
+    subprocess.run(["git", "remote", "add", remote, str(root)], cwd=root, check=True)
+for path, content in files.items():
+    if path.startswith("changes/"):
+        for line in range(25, 500, 40):
+            content = content.replace(f"line {line}\n", f"changed line {line}\n")
+        (root / path).write_text(content)
 PY
 
 swift build -c release --product Folmi >/dev/null
@@ -70,18 +123,21 @@ binary="$app/Contents/MacOS/Folmi"
 # One settings folder for all runs, like daily use: the first run opens the project fresh, later runs restore it
 # (saved status, open tabs, reader position) the way a normal launch does.
 settings="$work/settings/workspace.json"; mkdir -m 700 -p "${settings:h}"
-python3 - "$settings" "$repo" "$large_repo" "$huge_repo" <<'PY'
+python3 - "$settings" "$repo" "$large_repo" "$huge_repo" "$ui_repo" <<'PY'
 import json, pathlib, sys
-settings, small, large, huge = sys.argv[1:]
+settings, small, large, huge, ui = sys.argv[1:]
 projects = [{"rootPath": path, "name": name, "isDemo": False, "environment": {}}
-            for path, name in [(small, "perf"), (large, "perf-large"), (huge, "perf-huge")]]
+            for path, name in [(small, "perf"), (large, "perf-large"), (huge, "perf-huge"), (ui, "perf-ui")]]
 pathlib.Path(settings).write_text(json.dumps({"version": 1, "selectedProjectPath": small, "projects": projects}))
 PY
 
 # A freshly signed binary is slow only on its first launch. Warm it and the saved reader once, outside the samples.
 print "预热一次（不计入测量）"
-if ! timeout 180 "$binary" --workspace-file "$settings" --perf-log "$work/warmup.tsv" --perf-run >/dev/null 2>&1; then
-  print "预热运行异常退出" >&2
+if timeout 180 "$binary" --workspace-file "$settings" --perf-log "$work/warmup.tsv" --perf-run >"$work/warmup.log" 2>&1; then
+  :
+else
+  print "预热运行退出码：$?" >&2
+  print "预热运行异常退出，目录：$work" >&2
   exit 1
 fi
 
@@ -104,22 +160,49 @@ else
   print "测量前机器负载 $load_average（核数 $cpu_count）"
 fi
 
+failed=0
 for run in $(seq 1 "$runs"); do
   log="$work/run-$run.tsv"
-  timeout 180 "$binary" --workspace-file "$settings" --perf-log "$log" --perf-run >/dev/null 2>&1 || print "第 $run 次运行异常退出" >&2
-  print "第 $run 次：$(wc -l < "$log" | tr -d ' ') 条记录"
+  if timeout 180 "$binary" --workspace-file "$settings" --perf-log "$log" --perf-run >"$work/run-$run.log" 2>&1; then
+    :
+  else
+    print "第 $run 次运行异常退出，退出码：$?" >&2
+    failed=1
+  fi
+  [[ ! -f "$log" ]] || print "第 $run 次：$(wc -l < "$log" | tr -d ' ') 条记录"
 done
 
 python3 - "$work" "$runs" "$budget" "$load_warning" <<'PY'
 import sys, statistics, collections, pathlib
 work, runs, budget, load_warning = pathlib.Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
 launch, switch = collections.defaultdict(list), collections.defaultdict(list)
+phases = collections.defaultdict(list)
+expected = {"allChanges.open": 1, "allChanges.refreshFrame": 3, "allChanges.stall": 4,
+            "history.open": 1, "history.select": 20, "history.filter": 9,
+            "editor.keystroke markdown": 8, "editor.keystroke code": 8, "editor.highlight": 8, "reader.update": 8}
+incomplete = False
 for run in range(1, runs + 1):
-    for line in (work / f"run-{run}.tsv").read_text().splitlines():
+    counts = collections.Counter()
+    run_phases = collections.defaultdict(float)
+    path = work / f"run-{run}.tsv"
+    for line in (path.read_text().splitlines() if path.exists() else []):
         name, ms, detail = (line.split("\t") + [""])[:3]
-        if name == "error": print(f"第 {run} 次出错：{detail}"); continue
-        key = name if not name.startswith(("switch.", "reader.")) else f"{name} {detail.split(' ')[0] if name == 'switch.reader' else ''}".strip()
+        if name == "error":
+            print(f"第 {run} 次出错：{detail}")
+            incomplete = True
+            continue
+        key = f"{name} {detail.split()[0]}" if name in ("switch.reader", "editor.keystroke") else name
+        counts[key] += 1
+        if ".phase." in name:
+            run_phases[(name, detail.split()[0])] += float(ms)
+            continue
         (launch if name.startswith("launch.") else switch)[key].append(float(ms))
+    for (name, _), total in run_phases.items():
+        phases[name].append(total)
+    for name, count in expected.items():
+        if counts[name] != count:
+            print(f"第 {run} 次 {name}：记录到 {counts[name]} / {count} 次")
+            incomplete = True
 def row(name, values):
     values = sorted(values)
     p90 = values[min(len(values) - 1, int(len(values) * 0.9))]
@@ -128,6 +211,9 @@ print("\n启动（从进程启动算起）")
 for name, values in sorted(launch.items(), key=lambda item: statistics.median(item[1])): row(name, values)
 print("\n切换（从操作开始算起）")
 for name, values in sorted(switch.items()): row(name, values)
+if phases:
+    print("\n分段（同一次操作中的相同分段合计，部分分段并行或包含子分段）")
+    for name, values in sorted(phases.items()): row(name, values)
 print(f"\n原始数据：{work}")
 if budget:
     medians = {k: statistics.median(v) for k, v in {**launch, **switch}.items()}
@@ -151,4 +237,6 @@ if budget:
         if not ok: over.append("switch.hugeProject.stall")
         print(f"  {'✓' if ok else '✗'} switch.hugeProject.stall: {huge_stall:.1f} ms（switch.largeProject.stall {large_stall:.1f} ms × 1.5 + 30 ms，上限 {limit:.1f} ms）")
     if over: sys.exit(1)
+if incomplete: sys.exit(1)
 PY
+exit "$failed"

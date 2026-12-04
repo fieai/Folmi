@@ -87,32 +87,48 @@ public struct WorktreeStatus: Sendable, Equatable, Identifiable {
 
 extension GitRepository {
     public func worktrees() async throws -> [WorktreeInfo] {
-        let result = try runner().run(["worktree", "list", "--porcelain"], allowFailure: true)
-        guard result.status == 0 else { return [] }
-        return WorktreeInfo.parse(result.text)
+        try await read { git in
+            let result = try git.run(["worktree", "list", "--porcelain"], allowFailure: true)
+            guard result.status == 0 else { return [] }
+            return WorktreeInfo.parse(result.text)
+        }
     }
 
     /// One `git status` per worktree plus one `rev-list` for its own commits; nothing is hashed.
     public func worktreeStatuses(_ list: [WorktreeInfo]) async -> [WorktreeStatus] {
-        list.map { info in
-            let git = GitProcess(directory: URL(fileURLWithPath: info.path), environment: environment)
-            guard let status = try? git.run(["status", "--porcelain=v2", "-z", "--untracked-files=normal"], allowFailure: true),
-                  status.status == 0 else {
-                return WorktreeStatus(info: info, changes: 0, ownCommits: 0, modified: nil, unreadable: true)
+        let environment = self.environment
+        return await withTaskGroup(of: (Int, WorktreeStatus).self) { group in
+            var statuses: [Int: WorktreeStatus] = [:]
+            for (index, info) in list.enumerated() {
+                if index >= 4, let (completed, status) = await group.next() { statuses[completed] = status }
+                group.addTask {
+                    let git = GitProcess(directory: URL(fileURLWithPath: info.path), environment: environment)
+                    let status = try? await Self.performRead({ Self.worktreeStatus(info, git: $0) }, with: git)
+                    return (index, status ?? WorktreeStatus(info: info, changes: 0, ownCommits: 0, modified: nil, unreadable: true))
+                }
             }
-            // A rename record carries its old path as the next field, which starts with neither marker.
-            let changes = status.text.split(separator: "\0").filter {
-                $0.hasPrefix("1 ") || $0.hasPrefix("2 ") || $0.hasPrefix("u ") || $0.hasPrefix("? ")
-            }.count
-            var own = 0
-            if let head = info.head {
-                // Every branch but its own, plus remote branches and tags; ref patterns keep the argument list short.
-                let others = (info.branch.map { ["--exclude=" + $0] } ?? []) + ["--branches", "--remotes", "--tags"]
-                let count = try? git.run(["rev-list", "--count", head, "--not"] + others, allowFailure: true)
-                own = count?.status == 0 ? Int(count!.text.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0 : 0
-            }
-            return WorktreeStatus(info: info, changes: changes, ownCommits: own, modified: Self.lastMoved(info.path))
+            for await (index, status) in group { statuses[index] = status }
+            return list.indices.compactMap { statuses[$0] }
         }
+    }
+
+    private static func worktreeStatus(_ info: WorktreeInfo, git: GitProcess) -> WorktreeStatus {
+        guard let status = try? git.run(["status", "--porcelain=v2", "-z", "--untracked-files=normal"], allowFailure: true),
+              status.status == 0 else {
+            return WorktreeStatus(info: info, changes: 0, ownCommits: 0, modified: nil, unreadable: true)
+        }
+        // A rename record carries its old path as the next field, which starts with neither marker.
+        let changes = status.text.split(separator: "\0").filter {
+            $0.hasPrefix("1 ") || $0.hasPrefix("2 ") || $0.hasPrefix("u ") || $0.hasPrefix("? ")
+        }.count
+        var own = 0
+        if let head = info.head {
+            // Every branch but its own, plus remote branches and tags; ref patterns keep the argument list short.
+            let others = (info.branch.map { ["--exclude=" + $0] } ?? []) + ["--branches", "--remotes", "--tags"]
+            let count = try? git.run(["rev-list", "--count", head, "--not"] + others, allowFailure: true)
+            own = count?.status == 0 ? Int(count!.text.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0 : 0
+        }
+        return WorktreeStatus(info: info, changes: changes, ownCommits: own, modified: Self.lastMoved(info.path))
     }
 
     /// Removes a linked worktree's folder and its admin files; its branch stays. Refuses anything `canRemove` refuses,

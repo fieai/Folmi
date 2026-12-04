@@ -3,10 +3,43 @@ import SwiftUI
 
 @MainActor
 final class FolmiAppDelegate: NSObject, NSApplicationDelegate {
+    static weak var shared: FolmiAppDelegate?
     weak var model: FolmiModel?
+    var openMainWindow: (() -> Void)?
+    var didBootstrap = false
+
     func applicationWillFinishLaunching(_ notification: Notification) {
+        Self.shared = self
         FinderService.shared.install()
     }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if let visible = sender.windows.first(where: { $0.isVisible && $0.canBecomeMain && !($0 is NSPanel) }) {
+            visible.makeKeyAndOrderFront(nil)
+            sender.activate(ignoringOtherApps: true)
+            return false
+        }
+        showMainWindow()
+        return false
+    }
+
+    /// Brings the main window to the front: unhides the app, restores a minimized window, or reopens it if closed.
+    func showMainWindow() {
+        NSApp.unhide(nil)
+        if let window = Self.existingMainWindow(in: NSApp.windows) {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            openMainWindow?()
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    static func existingMainWindow(in windows: [NSWindow]) -> NSWindow? {
+        windows.first { $0.canBecomeMain && !($0 is NSPanel) && $0.identifier?.rawValue == FolmiApp.mainWindowID }
+            ?? windows.first { $0.canBecomeMain && !($0 is NSPanel) && !($0.delegate is StandaloneFileWindow) }
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let model else { return .terminateNow }
         return model.standaloneFiles.prepareToQuit() && model.prepareToQuit() ? .terminateNow : .terminateCancel
@@ -15,37 +48,42 @@ final class FolmiAppDelegate: NSObject, NSApplicationDelegate {
 
 @main
 struct FolmiApp: App {
+    static let mainWindowID = "main"
     @NSApplicationDelegateAdaptor(FolmiAppDelegate.self) private var delegate
+    @Environment(\.openWindow) private var openWindow
     @State private var model = FolmiModel(autoRefresh: true, checkEnvironmentOnStartup: true,
         terminalService: TerminalService(settingsDirectory: RuntimeOptions.workspaceURL.deletingLastPathComponent(),
                                          helper: TerminalService.bundledHelper))
 
     var body: some Scene {
-        WindowGroup("Folmi") {
+        Window("Folmi", id: Self.mainWindowID) {
             FolmiView(model: model)
                 .frame(minWidth: 1080, minHeight: 680)
                 .task {
-                    PerfLog.mark("launch.windowTask")
-                    LocalCLI.warm()
-                    InboxPanel.shared.register(model: model)
-                    delegate.model = model
-                    FinderService.shared.attach(model)
-                    AINotifier.shared.start(model: model)
-                    CommandHoldMonitor.shared.start(model: model)
-                    NSApplication.shared.setActivationPolicy(.regular)
-                    NSApplication.shared.activate(ignoringOtherApps: true)
-                    if !model.startupResumed { await model.checkGitEnvironment() }
-                    model.restoreBackgroundTerminals()
-                    model.syncTerminalTabs()
-                    if let sheet = RuntimeOptions.present, !model.gitStartupState.blocksGit {
-                        while model.snapshot == nil || model.busy { try? await Task.sleep(for: .milliseconds(100)) }
-                        try? await Task.sleep(for: .seconds(1))
-                        model.present(sheet)
+                    delegate.openMainWindow = { openWindow(id: Self.mainWindowID) }
+                    if !delegate.didBootstrap {
+                        delegate.didBootstrap = true
+                        PerfLog.mark("launch.windowTask")
+                        LocalCLI.warm()
+                        InboxPanel.shared.register(model: model)
+                        delegate.model = model
+                        FinderService.shared.attach(model)
+                        AINotifier.shared.start(model: model)
+                        CommandHoldMonitor.shared.start(model: model)
+                        NSApplication.shared.setActivationPolicy(.regular)
+                        NSApplication.shared.activate(ignoringOtherApps: true)
+                        if !model.startupResumed { await model.checkGitEnvironment() }
+                        model.restoreBackgroundTerminals()
+                        model.syncTerminalTabs()
+                        if let sheet = RuntimeOptions.present, !model.gitStartupState.blocksGit {
+                            while model.snapshot == nil || model.busy { try? await Task.sleep(for: .milliseconds(100)) }
+                            try? await Task.sleep(for: .seconds(1))
+                            model.present(sheet)
+                        }
+                        // A restored reader takes WebKit on demand. Otherwise, prepare a spare after the first screen.
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { ReaderWebViewPool.warmIfUnused() }
+                        model.updater.startChecking()
                     }
-                    // WebKit takes ~0.3 s of the main thread to start; that waits until the first screen is up, unless
-                    // the first screen is a Markdown document in reading mode (warmed above, beside the status read).
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { ReaderWebViewPool.warm() }
-                    model.updater.startChecking()
                     // The menu bar icon follows every project's status; plain `git status`, every two minutes.
                     while !Task.isCancelled {
                         try? await Task.sleep(for: .seconds(5))

@@ -66,7 +66,8 @@ final class AINotifier: NSObject, UNUserNotificationCenterDelegate {
         let opensAgent = response.notification.request.content.userInfo["agent"] as? Bool ?? false
         let opensProject = response.notification.request.content.userInfo["opensProject"] as? Bool ?? false
         await MainActor.run {
-            NSApp.activate(ignoringOtherApps: true)
+            if let delegate = FolmiAppDelegate.shared { delegate.showMainWindow() }
+            else { NSApp.activate(ignoringOtherApps: true) }
             if opensProject, let model = self.model, let project {
                 if model.projects.contains(where: { $0.rootPath == project }) { model.switchProject(project) }
                 else { model.open(URL(fileURLWithPath: project)) }

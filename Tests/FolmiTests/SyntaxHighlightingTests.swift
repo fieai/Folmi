@@ -3,6 +3,26 @@ import AppKit
 @testable import Folmi
 
 final class SyntaxHighlightingTests: XCTestCase {
+    func testIncrementalTokensMatchFullScanAcrossMultilineEdits() throws {
+        let source = "let prefix = 1\nlet value = 2\n/* outer\n /* nested */\n let hidden = 3\n*/\nlet tail = 4\nlet last = 5\n"
+        let old = try result(source, .swift)
+        let edited = [
+            source.replacingOccurrences(of: "value = 2", with: "value = 20"),
+            source.replacingOccurrences(of: "nested", with: "nested 🧪\nother line"),
+            source.replacingOccurrences(of: "*/\nlet tail", with: "\nlet tail"),
+            source.replacingOccurrences(of: "let value = 2", with: "let value = \"\"\"\nnew string\n\"\"\""),
+            source.replacingOccurrences(of: "let prefix = 1\n", with: ""),
+            source + "let appended = 6\n"
+        ]
+        for text in edited {
+            let update = try XCTUnwrap(SyntaxTokenizer.update(text, language: .swift, previousText: source, previous: old))
+            XCTAssertEqual(update.result.tokens, try result(text, .swift).tokens, text)
+            XCTAssertEqual(update.result.scannedUTF16Count, text.utf16.count)
+        }
+        let changed = try XCTUnwrap(SyntaxTokenizer.update(edited[0], language: .swift, previousText: source, previous: old))
+        XCTAssertEqual(changed.changedRange, (edited[0] as NSString).range(of: "let value = 20\n"))
+    }
+
     func testLanguageDetectionAndUnknownFilesStayPlain() throws {
         for path in ["src/a.js", "a.jsx", "a.MJS", "a.cjs"] { XCTAssertEqual(SyntaxLanguage(path: path), .javascript) }
         for path in ["src/a.ts", "a.tsx", "a.mts", "a.cts"] { XCTAssertEqual(SyntaxLanguage(path: path), .typescript) }

@@ -128,7 +128,7 @@ struct FileEditorPane: View {
                                     NativeCodeEditor(workspace: workspace, documentID: document.id, text: Binding(
                                         get: { workspace.documents.first { $0.id == document.id }?.text ?? "" },
                                         set: { workspace.updateText(id: document.id, text: $0) }
-                                    ), syntaxStatus: $syntaxStatus, column: column)
+                                    ), syntaxStatus: $syntaxStatus, column: column, tracksDocumentRevision: true)
                                     .opacity(reading || document.preview != nil ? 0 : 1)
                                     .allowsHitTesting(!reading && document.preview == nil)
                                     .accessibilityHidden(reading || document.preview != nil)

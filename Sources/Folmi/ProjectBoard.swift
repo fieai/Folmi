@@ -370,18 +370,18 @@ struct ProjectOverviewSheet: View {
 /// Menu bar: which projects still have something uncommitted, without opening the main window.
 struct MenuBarBoard: View {
     let model: FolmiModel
+    @Environment(\.openWindow) private var openWindow
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("Folmi").themedFont(.headline, points: 13)
                 Spacer()
-                Button("打开") { NSApp.activate(ignoringOtherApps: true); NSApp.windows.first { $0.canBecomeMain }?.makeKeyAndOrderFront(nil) }
+                Button("打开") { revealMainWindow() }
                     .controlSize(.small)
             }
             Divider()
             ProjectBoardList(board: model.board, current: model.repositoryURL?.path, onOpen: { row in
-                NSApp.activate(ignoringOtherApps: true)
-                NSApp.windows.first { $0.canBecomeMain }?.makeKeyAndOrderFront(nil)
+                revealMainWindow()
                 model.openBoardRow(row)
             }, compact: true)
             HStack(spacing: 6) {
@@ -400,7 +400,22 @@ struct MenuBarBoard: View {
             }
         }
         .padding(12).frame(width: 340)
-        .onAppear { if !model.gitStartupState.blocksGit { model.board.refresh(projects: model.projects) } }
+        .onAppear {
+            if let delegate = FolmiAppDelegate.shared, delegate.openMainWindow == nil {
+                delegate.openMainWindow = { openWindow(id: FolmiApp.mainWindowID) }
+            }
+            if !model.gitStartupState.blocksGit { model.board.refresh(projects: model.projects) }
+        }
+    }
+
+    private func revealMainWindow() {
+        if let delegate = FolmiAppDelegate.shared {
+            if delegate.openMainWindow == nil { delegate.openMainWindow = { openWindow(id: FolmiApp.mainWindowID) } }
+            delegate.showMainWindow()
+        } else {
+            openWindow(id: FolmiApp.mainWindowID)
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 }
 

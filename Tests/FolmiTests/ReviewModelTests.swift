@@ -231,6 +231,29 @@ final class ReviewModelTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testUnrelatedEditKeepsCachedDiffButRequiresCurrentSnapshotForActions() async throws {
+        let (model, _, demo) = try await makeModel()
+        let diff = try await reviewDiff(model)
+        let repository = try XCTUnwrap(model.repository)
+        let before = try XCTUnwrap(model.snapshot)
+        try Data("unrelated\n".utf8).write(to: demo.root.appendingPathComponent("unrelated.txt"))
+        let next = try await repository.load(reusing: before)
+        model.snapshot = next
+        let same = try XCTUnwrap(next.files.first { $0.path == diff.file.path })
+        let reused = try XCTUnwrap(model.cachedDiff(same, area: .working))
+        XCTAssertEqual(reused.fingerprint, diff.fingerprint)
+        XCTAssertEqual(reused.snapshotFingerprint, next.fingerprint)
+
+        let path = demo.root.appendingPathComponent(same.path)
+        let text = try String(contentsOf: path, encoding: .utf8)
+        try Data((text + "another edit\n").utf8).write(to: path)
+        let changed = try await repository.load(reusing: next)
+        model.snapshot = changed
+        let touched = try XCTUnwrap(changed.files.first { $0.path == same.path })
+        XCTAssertNil(model.cachedDiff(touched, area: .working))
+    }
+
     /// "上次还有" only when part of the changes was seen before; a project nobody reviewed yet just says what waits.
     @MainActor
     func testOpeningBannerSaysLastTimeOnlyAfterSomeWasSeen() async throws {
@@ -243,6 +266,23 @@ final class ReviewModelTests: XCTestCase {
         model.markSeen(diff.hunks[0], in: diff)
         await model.prepareOpeningBanner()
         XCTAssertEqual(model.openingBanner?.hasPrefix("上次还有"), true, model.openingBanner ?? "nil")
+    }
+
+    @MainActor
+    func testOpeningBannerWarmsDiffCacheWithoutLoadingReviewPage() async throws {
+        let (model, _, demo) = try await makeModel()
+        let path = "next-review.txt"
+        try Data("try this change next\n".utf8).write(to: demo.root.appendingPathComponent(path))
+        try await model.reload()
+        let file = try XCTUnwrap(model.snapshot?.files.first { $0.path == path })
+        model.diffCache.removeAll()
+
+        await model.prepareOpeningBanner()
+
+        let diff = try XCTUnwrap(model.cachedDiff(file, area: .working))
+        XCTAssertEqual(diff.rawPatch, "try this change next\n")
+        XCTAssertEqual(diff.snapshotFingerprint, model.snapshot?.fingerprint)
+        XCTAssertTrue(model.allChanges.isEmpty)
     }
 
     /// A folder that is not a repository says so in words and offers to pick another, instead of Git's exit 128.

@@ -8,13 +8,19 @@ import FolmiCore
 struct EditorDocument: Identifiable, Equatable {
     let id: String
     let path: String
-    var text: String
+    var text: String { didSet { textRevision = UUID() } }
+    private(set) var textRevision = UUID()
     var originalText: String
     var fingerprint: String
     /// Set for a read-only preview tab (pictures, Word, PDF…); its text stays empty and its fingerprint is the file's
     /// size and modification time.
     var preview: FilePreviewKind? = nil
     var isDirty: Bool { text != originalText }
+}
+
+struct EditorTextEdit: Sendable {
+    let range: NSRange
+    let replacement: String
 }
 
 enum FileEditorError: LocalizedError, Equatable {
@@ -242,8 +248,8 @@ final class EditorWorkspace: ObservableObject {
     /// Shows a commit in the history view.
     var showCommit: ((String) -> Void)?
 
-    private static let maximumBytes = 2 * 1_024 * 1_024
-    private struct Format {
+    nonisolated private static let maximumBytes = 2 * 1_024 * 1_024
+    private struct Format: Sendable {
         let hasBOM: Bool
         let newline: String
         let mixedNewlines: Bool
@@ -253,6 +259,7 @@ final class EditorWorkspace: ObservableObject {
         let metadata: stat
     }
     private var formats: [String: Format] = [:]
+    private var diskStamps: [String: FileStamp] = [:]
 
     init(root: URL, markdownReading: Bool = true, singleFilePath: String? = nil) {
         defaultMarkdownReading = markdownReading
@@ -330,47 +337,92 @@ final class EditorWorkspace: ObservableObject {
     }
 
     private func readText(_ path: String) throws -> (text: String, format: Format, fingerprint: String) {
-        let disk = try withFile(path: path) { fd, _ in try read(fd: fd) }
+        let disk = try withFile(path: path) { fd, _ in try Self.read(fd: fd) }
         let (text, format) = try Self.decode(disk.bytes)
-        return (text, format, fingerprint(disk.bytes))
+        diskStamps[path] = FileStamp(disk.metadata)
+        return (text, format, Self.fingerprint(disk.bytes))
     }
 
     private func openPreview(_ path: String, kind: FilePreviewKind) throws {
-        let stamp = try withFile(path: path) { fd, _ in try previewStamp(fd: fd) }
-        documents.append(EditorDocument(id: path, path: path, text: "", originalText: "", fingerprint: stamp, preview: kind))
+        let metadata = try withFile(path: path) { fd, _ in try Self.regularFileStat(fd: fd) }
+        diskStamps[path] = FileStamp(metadata)
+        documents.append(EditorDocument(id: path, path: path, text: "", originalText: "", fingerprint: Self.previewStamp(metadata), preview: kind))
         tabStates[path] = EditorTabState(path: path)
     }
 
     /// A preview tab is not read into memory; its size and modification time tell when the file changed.
-    private func previewStamp(fd: Int32) throws -> String {
-        var metadata = stat()
-        guard fstat(fd, &metadata) == 0 else { throw systemError() }
-        guard metadata.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { throw FileEditorError.notRegularFile }
-        return "\(metadata.st_size)-\(metadata.st_mtimespec.tv_sec).\(metadata.st_mtimespec.tv_nsec)"
+    nonisolated private static func previewStamp(_ metadata: stat) -> String {
+        "\(metadata.st_size)-\(metadata.st_mtimespec.tv_sec).\(metadata.st_mtimespec.tv_nsec)"
     }
 
-    /// Re-reads open documents that have no unsaved edits and takes the disk version when it differs. Documents with
-    /// edits are left alone; saving them still refuses to overwrite a newer disk file. Returns the replaced ids.
+    private struct CleanTab: Sendable {
+        let id: String
+        let fingerprint: String
+        let stamp: FileStamp?
+        let isPreview: Bool
+    }
+
+    private struct CleanReload: Sendable {
+        let tab: CleanTab
+        let stamp: FileStamp
+        let fingerprint: String
+        let text: String?
+        let format: Format?
+    }
+
+    private var cleanTabs: [CleanTab] {
+        documents.filter { !$0.isDirty }.map {
+            CleanTab(id: $0.id, fingerprint: $0.fingerprint, stamp: diskStamps[$0.id], isPreview: $0.preview != nil)
+        }
+    }
+
+    /// Only changed clean documents are read after the stat check. Saving a draft still verifies the disk bytes.
     @discardableResult
     func reloadCleanDocuments() -> [String] {
-        var replaced: [String] = []
-        for index in documents.indices where !documents[index].isDirty {
-            let id = documents[index].id
-            if documents[index].preview != nil {
-                guard let stamp = try? withFile(path: id, { fd, _ in try previewStamp(fd: fd) }),
-                      stamp != documents[index].fingerprint else { continue }
-                documents[index].fingerprint = stamp
-                externalChanges[id] = Date()
-                replaced.append(id)
-                continue
+        applyCleanReloads(Self.readCleanReloads(root: root, tabs: cleanTabs))
+    }
+
+    @discardableResult
+    func reloadCleanDocumentsInBackground() async -> [String] {
+        let root = self.root, tabs = cleanTabs
+        guard !tabs.isEmpty else { return [] }
+        let changes = await Task.detached(priority: .utility) { Self.readCleanReloads(root: root, tabs: tabs) }.value
+        return applyCleanReloads(changes)
+    }
+
+    nonisolated private static func readCleanReloads(root: URL, tabs: [CleanTab]) -> [CleanReload] {
+        let device = FileStamp.preciseDevice(at: root.path)
+        return tabs.compactMap { tab in
+            try? Self.withFile(root: root, path: tab.id) { fd, _ in
+                let metadata = try Self.regularFileStat(fd: fd)
+                let stamp = FileStamp(metadata)
+                if stamp == tab.stamp && stamp.hasPreciseChangeTime(on: device) { return nil }
+                if tab.isPreview {
+                    return CleanReload(tab: tab, stamp: stamp, fingerprint: Self.previewStamp(metadata), text: nil, format: nil)
+                }
+                let disk = try Self.read(fd: fd, metadata: metadata)
+                let fingerprint = Self.fingerprint(disk.bytes)
+                let decoded = fingerprint == tab.fingerprint ? nil : try Self.decode(disk.bytes)
+                return CleanReload(tab: tab, stamp: stamp, fingerprint: fingerprint, text: decoded?.0, format: decoded?.1)
             }
-            guard let disk = try? withFile(path: id, { fd, _ in try read(fd: fd) }),
-                  fingerprint(disk.bytes) != documents[index].fingerprint,
-                  let (text, format) = try? Self.decode(disk.bytes) else { continue }
-            documents[index].text = text
-            documents[index].originalText = text
-            documents[index].fingerprint = fingerprint(disk.bytes)
-            formats[id] = format
+        }
+    }
+
+    private func applyCleanReloads(_ changes: [CleanReload]) -> [String] {
+        var replaced: [String] = []
+        for change in changes {
+            let id = change.tab.id
+            guard let index = documents.firstIndex(where: { $0.id == id }), !documents[index].isDirty,
+                  documents[index].fingerprint == change.tab.fingerprint,
+                  (documents[index].preview != nil) == change.tab.isPreview, diskStamps[id] == change.tab.stamp else { continue }
+            diskStamps[id] = change.stamp
+            guard change.fingerprint != change.tab.fingerprint else { continue }
+            if let text = change.text {
+                documents[index].text = text
+                documents[index].originalText = text
+                formats[id] = change.format
+            }
+            documents[index].fingerprint = change.fingerprint
             externalChanges[id] = Date()
             replaced.append(id)
         }
@@ -607,6 +659,24 @@ final class EditorWorkspace: ObservableObject {
         documents[index].text = text
     }
 
+    func updateText(id: String, from revision: UUID, edits: [EditorTextEdit]) -> UUID? {
+        guard let index = documents.firstIndex(where: { $0.id == id }), documents[index].preview == nil,
+              documents[index].textRevision == revision else { return nil }
+        var text = documents[index].text
+        for edit in edits {
+            if let range = Range(edit.range, in: text) {
+                text.replaceSubrange(range, with: edit.replacement)
+            } else {
+                // TextKit can replace a scalar inside a composed character.
+                let source = text as NSString
+                guard edit.range.location <= source.length, NSMaxRange(edit.range) <= source.length else { return nil }
+                text = source.replacingCharacters(in: edit.range, with: edit.replacement)
+            }
+        }
+        documents[index].text = text
+        return documents[index].textRevision
+    }
+
     func saveSelected() throws {
         guard let id = selectedDocumentID else { return }
         try save(id: id)
@@ -720,7 +790,7 @@ final class EditorWorkspace: ObservableObject {
             throw FileEditorError.changedOnDisk
         }
         documents[index].originalText = documents[index].text
-        documents[index].fingerprint = fingerprint(data)
+        documents[index].fingerprint = Self.fingerprint(data)
     }
 
     func saveConflict(for id: String) -> EditorSaveConflict? {
@@ -734,39 +804,43 @@ final class EditorWorkspace: ObservableObject {
 
     private func writeSave(document: EditorDocument, data: Data) throws {
         try withFile(path: document.id) { fd, parentFD in
-            let before = try read(fd: fd)
-            guard fingerprint(before.bytes) == document.fingerprint else { throw FileEditorError.changedOnDisk }
+            let before = try Self.read(fd: fd)
+            guard Self.fingerprint(before.bytes) == document.fingerprint else { throw FileEditorError.changedOnDisk }
             let filename = try safeComponents(document.id).last!
             let temporaryName = ".folmi-save-\(UUID().uuidString)"
             let temporaryFD = openat(parentFD, temporaryName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
-            guard temporaryFD >= 0 else { throw systemError() }
+            guard temporaryFD >= 0 else { throw Self.systemError() }
             defer {
                 Darwin.close(temporaryFD)
                 unlinkat(parentFD, temporaryName, 0)
             }
             try write(data, fd: temporaryFD)
-            guard fchmod(temporaryFD, before.metadata.st_mode & mode_t(0o7777)) == 0 else { throw systemError() }
-            guard fsync(temporaryFD) == 0 else { throw systemError() }
+            guard fchmod(temporaryFD, before.metadata.st_mode & mode_t(0o7777)) == 0 else { throw Self.systemError() }
+            guard fsync(temporaryFD) == 0 else { throw Self.systemError() }
             // Check both the opened inode and the current directory entry before replacing it.
-            let latest = try read(fd: fd)
+            let latest = try Self.read(fd: fd)
             let currentFD = openat(parentFD, filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
             guard currentFD >= 0 else {
                 if errno == ELOOP { throw FileEditorError.symbolicLink }
                 throw FileEditorError.changedOnDisk
             }
             defer { Darwin.close(currentFD) }
-            let current = try read(fd: currentFD)
+            let current = try Self.read(fd: currentFD)
             guard latest.metadata.st_dev == before.metadata.st_dev,
                   latest.metadata.st_ino == before.metadata.st_ino,
                   current.metadata.st_dev == before.metadata.st_dev,
                   current.metadata.st_ino == before.metadata.st_ino,
-                  fingerprint(latest.bytes) == document.fingerprint,
-                  fingerprint(current.bytes) == document.fingerprint else { throw FileEditorError.changedOnDisk }
-            guard renameat(parentFD, temporaryName, parentFD, filename) == 0 else { throw systemError() }
+                  Self.fingerprint(latest.bytes) == document.fingerprint,
+                  Self.fingerprint(current.bytes) == document.fingerprint else { throw FileEditorError.changedOnDisk }
+            guard renameat(parentFD, temporaryName, parentFD, filename) == 0 else { throw Self.systemError() }
         }
     }
 
     private func safeComponents(_ path: String) throws -> [String] {
+        try Self.safeComponents(path, root: root)
+    }
+
+    nonisolated private static func safeComponents(_ path: String, root: URL) throws -> [String] {
         guard !path.isEmpty, !path.hasPrefix("/"), !path.contains("\0"),
               !root.pathComponents.contains(where: { $0.lowercased() == ".git" }) else { throw FileEditorError.unsafePath }
         let components = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
@@ -777,15 +851,19 @@ final class EditorWorkspace: ObservableObject {
     }
 
     private func withFile<T>(path: String, _ operation: (Int32, Int32) throws -> T) throws -> T {
-        let components = try safeComponents(path)
+        try Self.withFile(root: root, path: path, operation)
+    }
+
+    nonisolated private static func withFile<T>(root: URL, path: String, _ operation: (Int32, Int32) throws -> T) throws -> T {
+        let components = try Self.safeComponents(path, root: root)
         var directoryFD = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard directoryFD >= 0 else { throw systemError() }
+        guard directoryFD >= 0 else { throw Self.systemError() }
         defer { Darwin.close(directoryFD) }
         for directory in components.dropLast() {
             let next = openat(directoryFD, directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             guard next >= 0 else {
                 if errno == ELOOP || errno == ENOTDIR { throw FileEditorError.symbolicLink }
-                throw systemError()
+                throw Self.systemError()
             }
             Darwin.close(directoryFD)
             directoryFD = next
@@ -793,25 +871,30 @@ final class EditorWorkspace: ObservableObject {
         let fd = openat(directoryFD, components.last!, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else {
             if errno == ELOOP { throw FileEditorError.symbolicLink }
-            throw systemError()
+            throw Self.systemError()
         }
         defer { Darwin.close(fd) }
         return try operation(fd, directoryFD)
     }
 
-    private func read(fd: Int32) throws -> DiskFile {
+    nonisolated private static func regularFileStat(fd: Int32) throws -> stat {
         var metadata = stat()
-        guard fstat(fd, &metadata) == 0 else { throw systemError() }
+        guard fstat(fd, &metadata) == 0 else { throw Self.systemError() }
         guard metadata.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { throw FileEditorError.notRegularFile }
+        return metadata
+    }
+
+    nonisolated private static func read(fd: Int32, metadata: stat? = nil) throws -> DiskFile {
+        let metadata = try metadata ?? regularFileStat(fd: fd)
         guard metadata.st_size >= 0, metadata.st_size <= Self.maximumBytes else { throw FileEditorError.tooLarge }
-        guard lseek(fd, 0, SEEK_SET) >= 0 else { throw systemError() }
+        guard lseek(fd, 0, SEEK_SET) >= 0 else { throw Self.systemError() }
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 65_536)
         while true {
             let count = Darwin.read(fd, &buffer, buffer.count)
             if count < 0 {
                 if errno == EINTR { continue }
-                throw systemError()
+                throw Self.systemError()
             }
             if count == 0 { break }
             guard data.count + count <= Self.maximumBytes else { throw FileEditorError.tooLarge }
@@ -828,7 +911,7 @@ final class EditorWorkspace: ObservableObject {
                 let count = Darwin.write(fd, base.advanced(by: offset), bytes.count - offset)
                 if count < 0 {
                     if errno == EINTR { continue }
-                    throw systemError()
+                    throw Self.systemError()
                 }
                 guard count > 0 else { throw FileEditorError.io("无法完成文件写入") }
                 offset += count
@@ -853,11 +936,11 @@ final class EditorWorkspace: ObservableObject {
         return (normalized, Format(hasBOM: hasBOM, newline: newline, mixedNewlines: styles > 1))
     }
 
-    private func fingerprint(_ data: Data) -> String {
+    nonisolated private static func fingerprint(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    private func systemError() -> FileEditorError {
+    nonisolated private static func systemError() -> FileEditorError {
         .io(String(cString: strerror(errno)))
     }
 }

@@ -79,6 +79,12 @@ struct ProjectPreferences: Codable, Identifiable, Equatable {
     /// How many times each start command was run from 服务, by `LaunchCommand.id`; the most used comes first.
     var launchCounts: [String: Int] = [:]
     var customIcon: ProjectIcon?
+    /// The history page's branches: "focus" (current branch, its upstream and main), "all", or "custom" with
+    /// `historyRefs` (full ref names the user picked in the branch list).
+    var historyMode: String?
+    var historyRefs: [String] = []
+    /// The history page's branch list is folded away.
+    var historyBranchListHidden = false
 
     init(rootPath: String, name: String, isDemo: Bool = false, environment: [String: String] = [:],
          draftMessage: String = "", amendLast: Bool = false, deliveryProfiles: [DeliveryProfile] = [],
@@ -101,6 +107,7 @@ struct ProjectPreferences: Codable, Identifiable, Equatable {
         case rootPath, name, isDemo, environment, draftMessage, amendLast, deliveryProfiles, selectedProfileID, lastArea, editorTabs, selectedEditorPath, reviewComments, terminalTabs
         case terminalDirectories, terminalSessionIDs, reviewedLines, lastContent, selectedChangePath, largeRepository, largeRepositoryDeclined, reviewWatches
         case editorColumns, terminalColumns, linkedProjects, launchCommands, launchCounts, lastDeliveryKind, customIcon
+        case historyMode, historyRefs, historyBranchListHidden
     }
 
     init(from decoder: Decoder) throws {
@@ -134,6 +141,9 @@ struct ProjectPreferences: Codable, Identifiable, Equatable {
         launchCounts = (try? values.decodeIfPresent([String: Int].self, forKey: .launchCounts)) ?? [:]
         customIcon = try? values.decodeIfPresent(ProjectIcon.self, forKey: .customIcon)
         lastDeliveryKind = try? values.decodeIfPresent(DeliveryKind.self, forKey: .lastDeliveryKind)
+        historyMode = try? values.decodeIfPresent(String.self, forKey: .historyMode)
+        historyRefs = (try? values.decodeIfPresent([String].self, forKey: .historyRefs)) ?? []
+        historyBranchListHidden = (try? values.decodeIfPresent(Bool.self, forKey: .historyBranchListHidden)) ?? false
     }
 }
 

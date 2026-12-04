@@ -109,7 +109,7 @@ struct AllChangesView: View {
     @FocusState private var reasonFocused: Bool
     @State private var searchOpen = false
     @State private var searchQuery = ""
-    @State private var searchResult: (SearchRequest, DiffSearch.Result)?
+    @State private var searchResult: (request: SearchRequest, result: DiffSearch.Result, markers: [ReviewMarker])?
     @State private var searchIndex = 0
     @FocusState private var searchFocused: Bool
     @State private var narrowDiff = false
@@ -120,27 +120,31 @@ struct AllChangesView: View {
 
     /// The turn 全部改动 is narrowed to, if any (see `FolmiModel.turnFilter`).
     private var turn: AIBatch? { model.turnFilter.flatMap { id in model.aiBatches.first { $0.id == id } } }
-    private var diffs: [FileDiff] { model.visibleAllChanges }
+    private var pageData: AllChangesPageData { model.visibleAllChangesPage }
+    private var diffs: [FileDiff] { pageData.diffs }
     private var unified: Bool { model.diffLayout == .unified || (model.diffLayout == .automatic && narrowDiff) }
 
     private enum ReviewDecision { case accept, reject }
     /// Progress over what is on the page: the whole change set, or the turn's files.
     private var tally: ReviewTally {
-        turn == nil ? model.reviewTally : ReviewTally.make(diffs, ledger: model.reviewLedger, keys: ReviewKeyCache.keys)
+        turn == nil ? model.reviewTally : model.reviewProgress(in: pageData).tally
     }
-    private var stops: [AllChangesNavigator.Stop] { AllChangesNavigator.stops(diffs, collapsed: collapsed) }
-    private var current: AllChangesNavigator.Stop? { stops.indices.contains(cursor) ? stops[cursor] : nil }
+    private var stops: [AllChangesNavigator.Stop] { pageData.stops(collapsed: collapsed) }
+    private var current: AllChangesNavigator.Stop? {
+        let stops = self.stops
+        return stops.indices.contains(cursor) ? stops[cursor] : nil
+    }
     private struct SearchRequest: Equatable {
         let query: String
         let fingerprints: [String]
     }
     private var searchRequest: SearchRequest? {
         guard searchOpen, !searchQuery.isEmpty else { return nil }
-        return SearchRequest(query: searchQuery, fingerprints: diffs.map(\.fingerprint))
+        return SearchRequest(query: searchQuery, fingerprints: pageData.fingerprints)
     }
     private var matches: DiffSearch.Result? {
-        guard let searchResult, searchResult.0 == searchRequest else { return nil }
-        return searchResult.1
+        guard let searchResult, searchResult.request == searchRequest else { return nil }
+        return searchResult.result
     }
     private var activeHit: DiffSearchHit? {
         guard let hits = matches?.hits, hits.indices.contains(searchIndex) else { return nil }
@@ -162,13 +166,22 @@ struct AllChangesView: View {
     }
 
     private var page: some View {
+        let trace = PerfLog.uiTrace(for: "allChanges.open", "allChanges.refreshFrame")
+        let started = ContinuousClock.now
+        let data = pageData
+        let current = self.current
         let selectedHit = activeHit
+        let seenHunks = model.reviewProgress(in: data).seenHunks
+        let comments = model.currentReviewCommentsByFile
+        PerfLog.uiPhase(trace, "reviewProjection", since: started, detail: "files=\(data.diffs.count)")
         return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
                     summary
-                    ForEach(diffs, id: \.allChangesKey) { diff in
-                        reviewSection(diff, searchHit: selectedHit, proxy: proxy)
+                    ForEach(data.diffs, id: \.allChangesKey) { diff in
+                        let key = diff.allChangesKey
+                        reviewSection(diff, searchHit: selectedHit, currentHunk: current?.fileKey == key ? current?.hunkID : nil,
+                                      comments: comments[key] ?? [], seenHunks: seenHunks[key] ?? [], proxy: proxy)
                     }
                 }
             }
@@ -193,7 +206,7 @@ struct AllChangesView: View {
             .onChange(of: model.reviewFileJump) { _, request in
                 guard let request else { return }
                 model.reviewFileJump = nil
-                guard diffs.contains(where: { $0.allChangesKey == request.key }) else { return }
+                guard data.byKey[request.key] != nil else { return }
                 if searchOpen { searchOpen = false; searchResult = nil; searchFocused = false }
                 foldDecided.insert(request.key)
                 collapsed.remove(request.key)
@@ -236,7 +249,7 @@ struct AllChangesView: View {
                 proxy.scrollTo(hit.fileKey, anchor: .top)
             }
             .safeAreaInset(edge: .trailing, spacing: 0) {
-                let markers = reviewMarkers()
+                let markers = searchOpen ? (matches == nil ? [] : searchResult?.markers ?? []) : model.reviewMarkers(in: data)
                 if !markers.isEmpty {
                     ReviewMarkerRail(markers: markers) { destination in
                         switch destination {
@@ -263,8 +276,14 @@ struct AllChangesView: View {
         .focused($focused)
         .onKeyPress(phases: .down) { press in handle(press) }
         .onAppear { focused = true; decideFolds(); follow() }
+        .onChange(of: !diffs.isEmpty, initial: true) { _, ready in
+            if ready {
+                PerfLog.uiViewReady("allChanges.open")
+                PerfLog.uiFrame("allChanges.open")
+            }
+        }
         .onDisappear { model.reviewBrowsingFileKey = nil }
-        .task(id: diffs.map(\.fingerprint)) { await model.prepareCallImpacts(diffs) }
+        .task(id: data.fingerprints) { await model.prepareCallImpacts(data.diffs) }
         .task(id: searchRequest) {
             guard let request = searchRequest else { return }
             await runSearch(request, diffs: diffs)
@@ -273,14 +292,18 @@ struct AllChangesView: View {
             if completionFeedback.observe(snapshot) { completionTick += 1 }
         }
         .onChange(of: current?.fileKey) { _, _ in follow() }
-        .onChange(of: diffs.map(\.allChangesKey)) { _, _ in decideFolds(); settleCursor() }
-        .onChange(of: diffs.map(\.fingerprint)) { _, _ in settleCursor() }
+        .onChange(of: data.keys) { _, _ in decideFolds(); settleCursor() }
+        .onChange(of: data.fingerprints) { _, _ in
+            settleCursor()
+            PerfLog.uiViewReady("allChanges.refreshFrame")
+        }
         .onChange(of: model.reviewTally.remaining == 0 && !diffs.isEmpty) { _, done in
             if done { model.scheduleCommitSuggestion(settled: true) }
         }
     }
 
-    private func reviewSection(_ diff: FileDiff, searchHit: DiffSearchHit?, proxy: ScrollViewProxy) -> some View {
+    private func reviewSection(_ diff: FileDiff, searchHit: DiffSearchHit?, currentHunk: String?,
+                               comments: [ReviewComment], seenHunks: Set<String>, proxy: ScrollViewProxy) -> some View {
         let key = diff.allChangesKey
         let hit = searchHit.flatMap { $0.fileKey == key ? $0 : nil }
         return Section {
@@ -294,12 +317,12 @@ struct AllChangesView: View {
                     onToggleLine: { model.toggleAllChangesLine($0, in: $1) }, onApplyHunk: model.applyHunk,
                     onApplySelection: { model.applyAllChangesSelection($0, in: $1) },
                     onStageFile: model.stageFile, onUnstageFile: model.unstageFile, onEditFile: model.editPath,
-                    comments: model.currentReviewComments.filter { $0.path == diff.file.path && $0.area == diff.area },
+                    comments: comments,
                     onComment: { model.addAllChangesComment($0, hunk: $1, in: $2) },
                     onDeleteComment: model.deleteReviewComment,
                     showsHeader: false,
-                    currentHunkID: current?.fileKey == key ? current?.hunkID : nil,
-                    seenHunkIDs: seenHunks(diff),
+                    currentHunkID: currentHunk,
+                    seenHunkIDs: seenHunks,
                     onExplain: model.explainHunk,
                     onHandToAgent: model.handHunkToAgent,
                     agentTitle: model.agentTitle,
@@ -338,7 +361,7 @@ struct AllChangesView: View {
             let result = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
             guard !Task.isCancelled, request == searchRequest else { return }
             searchIndex = 0
-            searchResult = (request, result)
+            searchResult = (request, result, pageData.searchMarkers(result.hits))
         } catch {
             // Typing again or changing the review scope supersedes this search.
         }
@@ -399,62 +422,14 @@ struct AllChangesView: View {
         searchFocused = true
     }
 
-    private func reviewMarkers() -> [ReviewMarker] {
-        let files = diffs
-        guard !files.isEmpty else { return [] }
-        var offsets: [String: Int] = [:]
-        var total = 0
-        for diff in files {
-            offsets[diff.allChangesKey] = total
-            total += max(1, diff.hunks.count)
-        }
-        let unit = 1 / Double(total)
-        if searchOpen {
-            let hits = matches?.hits ?? []
-            let filesByKey = Dictionary(uniqueKeysWithValues: files.map { ($0.allChangesKey, $0) })
-            var hunkPositions: [String: [String: Int]] = [:]
-            return hits.enumerated().compactMap { index, hit in
-                guard let file = filesByKey[hit.fileKey], let offset = offsets[hit.fileKey] else { return nil }
-                if hunkPositions[hit.fileKey] == nil {
-                    hunkPositions[hit.fileKey] = Dictionary(uniqueKeysWithValues: file.hunks.enumerated().map { ($0.element.id, $0.offset) })
-                }
-                let withinFile = hit.hunkID.flatMap { hunkPositions[hit.fileKey]?[$0] } ?? 0
-                return ReviewMarker(id: .match(index), position: (Double(offset + withinFile) + 0.5) * unit,
-                                    token: .accent, title: "第 \(index + 1) 项 · \(file.file.path)")
-            }
-        }
-
-        let comments = Dictionary(grouping: model.sendableReviewComments.filter { !$0.isReaderComment }) {
-            $0.area.rawValue + ":" + $0.path
-        }
-        return files.flatMap { file -> [ReviewMarker] in
-            let key = file.allChangesKey
-            let offset = offsets[key, default: 0]
-            var markers: [ReviewMarker] = []
-            if ReviewRiskRules.assess(file).level == .high {
-                markers.append(ReviewMarker(id: .file(key, hunkID: nil, comment: nil), position: (Double(offset) + 0.5) * unit,
-                                            token: .removed, title: "高风险 · \(file.file.path)"))
-            }
-            for comment in comments[key, default: []] {
-                let hunk = comment.hunkID(in: file)
-                let withinFile = hunk.flatMap { id in file.hunks.firstIndex { $0.id == id } } ?? 0
-                markers.append(ReviewMarker(id: .file(key, hunkID: hunk, comment: comment.id),
-                                            position: (Double(offset + withinFile) + 0.5) * unit,
-                                            token: .modified, title: "评论 · \(comment.reference)"))
-            }
-            return markers
-        }
-    }
-
     // MARK: Review
 
-    private func seenHunks(_ diff: FileDiff) -> Set<String> {
-        Set(diff.hunks.filter { model.isSeen($0, in: diff) }.map(\.id))
-    }
     private func isSeen(_ stop: AllChangesNavigator.Stop) -> Bool {
-        guard let diff = diff(for: stop) else { return true }
-        if let id = stop.hunkID, let hunk = diff.hunks.first(where: { $0.id == id }) { return model.isSeen(hunk, in: diff) }
-        return model.isFileSeen(diff)
+        let page = pageData
+        guard page.byKey[stop.fileKey] != nil else { return true }
+        let progress = model.reviewProgress(in: page)
+        if let id = stop.hunkID { return progress.seenHunks[stop.fileKey]?.contains(id) == true }
+        return progress.seenFiles.contains(stop.fileKey)
     }
     /// The next unseen stop after `index` (wrapping), or nil when everything is seen.
     private func nextUnseen(after index: Int, forward: Bool = true) -> Int? {
@@ -944,7 +919,7 @@ struct AllChangesView: View {
 
     private func diff(for stop: AllChangesNavigator.Stop?) -> FileDiff? {
         guard let stop else { return nil }
-        return diffs.first { $0.allChangesKey == stop.fileKey }
+        return pageData.byKey[stop.fileKey]
     }
 }
 

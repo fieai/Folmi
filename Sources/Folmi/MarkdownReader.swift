@@ -30,13 +30,14 @@ struct MarkdownReaderView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> WKWebView {
         PerfLog.mark("launch.readerCreated")
+        let started = ContinuousClock.now
         let prepared = ReaderWebViewPool.take() ?? ReaderWebViewPool.make()
+        PerfLog.interval("reader.webViewAcquire", since: started)
         prepared.files.root = workspace.root
         prepared.messages.target = context.coordinator
         let webView = prepared.webView
         webView.navigationDelegate = context.coordinator
         context.coordinator.attach(webView, loaded: prepared.loaded)
-        ReaderWebViewPool.refillLater()
         return webView
     }
 
@@ -67,10 +68,14 @@ struct MarkdownReaderView: NSViewRepresentable {
 
         private weak var webView: WKWebView?
         private var parent: MarkdownReaderView?
-        private var loaded = false
+        private(set) var loaded = false
         private var renderedKey: RenderKey?
+        private var renderedBlocks: [String] = []
+        private var startedInitialRender = false
         private var pendingRender: PendingRender?
         private var renderRevision = 0
+        private(set) var appliedRenderRevision = 0
+        private var recoveringTemplate = false
         private var renderTask: Task<Void, Never>?
         private var marksTask: Task<Void, Never>?
         private var navigationRevision: UInt64 = 0
@@ -82,7 +87,7 @@ struct MarkdownReaderView: NSViewRepresentable {
 
         func attach(_ webView: WKWebView, loaded: Bool = false) {
             self.webView = webView
-            if loaded { self.loaded = true; PerfLog.interval("reader.templateLoad", since: createdAt, detail: "prewarmed") }
+            if loaded { templateReady(detail: "prewarmed") }
         }
         func openFind() {
             guard let webView else { return }
@@ -103,7 +108,21 @@ struct MarkdownReaderView: NSViewRepresentable {
             updateActive(view)
             // Rendering the hidden reader on every keystroke would defeat the paired reader's debounce.
             if !view.active { navigationRevision = view.navigationRevision }
-            guard loaded, view.isMarkdown, view.active else { return }
+            guard view.isMarkdown, view.active else { return }
+            if !loaded {
+                if !startedInitialRender {
+                    startedInitialRender = true
+                    let path = view.documentID, text = view.text
+                    // WebKit must load its template on the main actor. The first document's
+                    // HTML can be prepared independently while that load is in flight.
+                    Task(priority: .utility) {
+                        let started = ContinuousClock.now
+                        _ = await ReaderRenderCache.render(path: path, text: text, priority: .utility)
+                        PerfLog.interval("reader.prepareBeforeTemplate", since: started, detail: path)
+                    }
+                }
+                return
+            }
             let style = MarkdownReaderPage.style(theme: view.theme, presentation: view.presentation)
             let key = RenderKey(documentID: view.documentID, text: view.text, style: style)
             let documentChanged = renderedKey?.documentID != view.documentID
@@ -132,8 +151,12 @@ struct MarkdownReaderView: NSViewRepresentable {
                         scroll(toLine: line, smooth: false)
                     }
                 }
-                if previous?.active == false, let start = PerfLog.readerSwitchStart(for: key.documentID) {
-                    reportPaint(for: key, switchStart: start)
+                if previous?.active == false, appliedRenderRevision == renderRevision {
+                    if PerfLog.measuringUI {
+                        PerfLog.uiReaderDidApply(root: view.workspace.root, column: view.columnID, path: key.documentID)
+                    } else if let start = PerfLog.readerSwitchStart(for: key.documentID) {
+                        reportPaint(for: key, switchStart: start)
+                    }
                 }
             }
             flashedChange = view.externalChange
@@ -188,9 +211,12 @@ struct MarkdownReaderView: NSViewRepresentable {
             pendingRender = PendingRender(key: key, line: line, explicitScroll: explicitScroll)
             let (path, text) = (key.documentID, key.text)
             let renderStart = ContinuousClock.now
+            // A patch is relative to the DOM revision WebKit has confirmed.
+            let previousBlocks = !documentChanged && renderedKey?.text != text && appliedRenderRevision == renderRevision
+                ? renderedBlocks : nil
             // A page rendered before (or prefetched) goes to the web view at once. Handing it over from a task put it
             // behind the window's layout pass, about 40 ms on every switch.
-            if !debounce, let cached = ReaderRenderCache.find(path: path, text: text) {
+            if !debounce, previousBlocks == nil, let cached = ReaderRenderCache.find(path: path, text: text) {
                 show(cached, key: key, documentChanged: documentChanged, flashFrom: flashFrom, renderStart: renderStart)
                 return
             }
@@ -199,18 +225,26 @@ struct MarkdownReaderView: NSViewRepresentable {
                     do { try await Task.sleep(nanoseconds: 150_000_000) } catch { return }
                 }
                 let rendered = await ReaderRenderCache.render(path: path, text: text, priority: .userInitiated)
+                let edits: String?
+                if let previousBlocks {
+                    edits = await Task.detached(priority: .userInitiated) {
+                        ReaderBlockEdit.json(from: previousBlocks, to: rendered.blocks)
+                    }.value
+                } else { edits = nil }
                 guard let self, !Task.isCancelled, !self.dismantled else { return }
-                self.show(rendered, key: key, documentChanged: documentChanged, flashFrom: flashFrom, renderStart: renderStart)
+                self.show(rendered, key: key, documentChanged: documentChanged, flashFrom: flashFrom,
+                          renderStart: renderStart, edits: edits)
             }
         }
 
         private func show(_ rendered: ReaderRenderCache.Entry, key: RenderKey, documentChanged: Bool, flashFrom: String?,
-                          renderStart: ContinuousClock.Instant) {
+                          renderStart: ContinuousClock.Instant, edits: String? = nil) {
             guard let request = pendingRender, request.key == key, let parent else { return }
             let line = request.line
-            let (html, path, text) = (rendered.html, rendered.path, rendered.text)
+            let (path, text) = (rendered.path, rendered.text)
             if renderedKey?.style != key.style { js("wb.style(\(Self.json(key.style)))") }
             renderedKey = key
+            renderedBlocks = rendered.blocks
             pendingRender = nil
             renderRevision += 1
             PerfLog.readerStep("reader.renderAt")
@@ -218,18 +252,16 @@ struct MarkdownReaderView: NSViewRepresentable {
             // Rendering can finish after more scrolling; restore the editor's current place, not the render's input.
             let following = readerDroveScroll ? nil : parent.workspace.followingEditorLine(for: path, column: parent.column)
             let scroll = (request.explicitScroll ? line : following ?? line).map(String.init) ?? "null"
-            let render = "wb.render(\(Self.json(html)), \(scroll), \(documentChanged), \(Self.json(path)), \(renderRevision))"
+            let encodedPath = Self.json(path)
+            let render: String
+            if let edits {
+                render = "wb.patch(\(edits), \(scroll), \(encodedPath), \(renderRevision))"
+            } else {
+                render = "wb.render(\(rendered.encodedHTML), \(scroll), \(documentChanged), \(encodedPath), \(renderRevision))"
+            }
             // The selection bar is in the page template; it names the agent the AI tab would use now.
             updateSelectionAgentTitle()
-            if PerfLog.enabled {
-                let swiftDone = ContinuousClock.now
-                PerfLog.interval("reader.swift", since: renderStart, detail: path)
-                webView?.evaluateJavaScript("(()=>{const t=performance.now();\(render);const a=performance.now()-t;document.body.offsetHeight;return [a, performance.now()-t]})()") { value, _ in
-                    if let pair = value as? [Double] { PerfLog.note("reader.js", "render \(Int(pair[0]))ms layout \(Int(pair[1]))ms \(html.utf8.count)B") }
-                    PerfLog.interval("reader.jsRoundtrip", since: swiftDone)
-                }
-                reportPaint(for: key, switchStart: PerfLog.readerSwitchStart(for: path), renderStart: renderStart)
-            } else { js(render) }
+            apply(render, key: key, bytes: rendered.htmlBytes, renderStart: renderStart)
             loadMarks(parent)
             // The outline is published state; this can run inside a view update, so it moves to the next turn.
             let layout = rendered.layout
@@ -249,12 +281,49 @@ struct MarkdownReaderView: NSViewRepresentable {
             }
         }
 
+        private func apply(_ script: String, key: RenderKey, bytes: Int, renderStart: ContinuousClock.Instant) {
+            let revision = renderRevision
+            let path = key.documentID
+            let editingStart = PerfLog.editingSample.flatMap { $0.path == path ? $0.start : nil }
+            let switchStart = PerfLog.readerSwitchStart(for: path)
+            let swiftDone = ContinuousClock.now
+            let instrumented = PerfLog.enabled
+            if instrumented { PerfLog.interval("reader.swift", since: renderStart, detail: path) }
+            if PerfLog.measuringUI { PerfLog.note("reader.fixture", "\(path) submitted revision=\(revision)") }
+            let source = instrumented
+                ? "(()=>{const t=performance.now();\(script);const a=performance.now()-t;document.body.offsetHeight;return [a, performance.now()-t]})()"
+                : "(()=>{\(script);return \(revision)})()"
+            webView?.evaluateJavaScript(source) { [weak self] value, error in
+                guard let self, !self.dismantled, self.renderRevision == revision else { return }
+                if let error {
+                    PerfLog.note("reader.applyFailed", "\(path) revision=\(revision) \(error.localizedDescription)")
+                    self.recoverTemplate()
+                    return
+                }
+                self.appliedRenderRevision = revision
+                self.recoveringTemplate = false
+                guard instrumented, let parent = self.parent, parent.active, parent.documentID == path else { return }
+                if PerfLog.measuringUI {
+                    // JavaScript has installed the DOM and flushed layout. Frame callbacks can wait while occluded.
+                    PerfLog.uiReaderDidApply(root: parent.workspace.root, column: parent.columnID, path: path)
+                    PerfLog.note("reader.fixture", "\(path) applied revision=\(revision)")
+                    if let editingStart { PerfLog.editingFinished("reader.update", path: path, start: editingStart) }
+                } else {
+                    if let pair = value as? [Double] { PerfLog.note("reader.js", "render \(Int(pair[0]))ms layout \(Int(pair[1]))ms \(bytes)B") }
+                    PerfLog.interval("reader.jsRoundtrip", since: swiftDone)
+                }
+            }
+            if instrumented, !PerfLog.measuringUI {
+                reportPaint(for: key, switchStart: switchStart, renderStart: renderStart)
+            }
+        }
+
         private func reportPaint(for key: RenderKey, switchStart: ContinuousClock.Instant?, renderStart: ContinuousClock.Instant? = nil) {
             let revision = renderRevision
             // A delayed callback belongs to the visible document and the measured switch that requested it.
             webView?.callAsyncJavaScript("await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); return 0",
                                          arguments: [:], in: nil, in: .page) { [weak self] result in
-                guard case .success = result, let self, !self.dismantled, self.renderRevision == revision,
+                guard case .success = result, let self, !self.dismantled, self.appliedRenderRevision == revision, self.renderRevision == revision,
                       self.parent?.active == true, self.parent?.documentID == key.documentID else { return }
                 PerfLog.readerPainted(key.documentID, bytes: key.text.utf8.count, switchStart: switchStart, renderStart: renderStart)
             }
@@ -301,11 +370,34 @@ struct MarkdownReaderView: NSViewRepresentable {
 
         // MARK: Page events
 
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            recoverTemplate()
+        }
+
+        private func recoverTemplate() {
+            guard !dismantled, let webView else { return }
+            renderTask?.cancel()
+            marksTask?.cancel()
+            pendingRender = nil
+            renderedKey = nil
+            renderedBlocks = []
+            renderRevision += 1
+            guard !recoveringTemplate else { return }
+            recoveringTemplate = true
+            loaded = false
+            ReaderWebViewPool.loadTemplate(in: webView)
+        }
+
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             guard !loaded else { return }
-            loaded = true
-            PerfLog.interval("reader.templateLoad", since: createdAt)
+            templateReady()
             if let parent { update(parent) }
+        }
+
+        private func templateReady(detail: String = "") {
+            loaded = true
+            PerfLog.interval("reader.templateLoad", since: createdAt, detail: detail)
+            ReaderWebViewPool.refillLater()
         }
 
         /// The page itself never navigates: links come through `wb` messages, anything else is opened outside.
@@ -438,7 +530,7 @@ struct MarkdownReaderView: NSViewRepresentable {
             return NSRange(location: lines.location + start, length: end - start)
         }
 
-        static func json(_ string: String) -> String {
+        nonisolated static func json(_ string: String) -> String {
             let data = (try? JSONSerialization.data(withJSONObject: [string])) ?? Data("[\"\"]".utf8)
             let array = String(data: data, encoding: .utf8) ?? "[\"\"]"
             return String(array.dropFirst().dropLast())
@@ -660,12 +752,11 @@ enum MarkdownReaderPage {
     function topBlock(){
       let best=null;for(const el of blocks()){if(el.closest('#pop'))continue;const r=el.getBoundingClientRect();
         if(r.bottom>8){if(!best||r.top<=8)best=el;if(r.top>8)break}}return best}
-    function decorate(){
-      doc.querySelectorAll('.code').forEach(c=>{const t=document.createElement('div');t.className='tools';
+    function addCodeTools(root){
+      root.querySelectorAll('.code').forEach(c=>{const t=document.createElement('div');t.className='tools';
         if(c.dataset.lang){const s=document.createElement('span');s.textContent=c.dataset.lang;t.appendChild(s)}
         const b=document.createElement('button');b.textContent='复制';b.onclick=(e)=>{e.stopPropagation();post({type:'copy',text:c.querySelector('code').innerText})};
-        t.appendChild(b);c.appendChild(t)});
-      typeset();applyMarks()}
+        t.appendChild(b);c.appendChild(t)})}
     // Formulas and diagrams: KaTeX / Mermaid are bundled and loaded only once a document has one, so other documents
     // pay nothing. Ready libraries typeset synchronously (no jump on every keystroke); diagrams are cached by source.
     const ASSET='folmi-asset://local/';let katexReady=null,mermaidReady=null,chartSeq=0;const charts=new Map();
@@ -734,6 +825,15 @@ enum MarkdownReaderPage {
     fq.addEventListener('keydown',(e)=>{if(e.key==='Enter'){e.preventDefault();go(cur+(e.shiftKey?-1:1))}
       else if(e.key==='Escape'){e.preventDefault();closeFind()}});
     bar.addEventListener('click',(e)=>{const b=e.target.closest('button');if(!b)return;const d=+b.dataset.dir;if(d===0)closeFind();else go(cur+d);fq.focus()});
+    function renderPage(line,fresh,path,revision,apply){
+      if(renderedPath!==path)marks=[];
+      renderedPath=path;renderRevision=revision;stopReaderFollow();clearTimeout(scrollTimer);
+      const anchor=fresh?null:topBlock(),key=anchor?anchor.dataset.line:null,delta=anchor?anchor.getBoundingClientRect().top:0;
+      apply();typeset();applyMarks();hide();if(bar.classList.contains('on')&&fq.value)runFind(true);
+      if(line!==null&&line!==undefined){wb.scrollToLine(line,false)}
+      else if(key!==null){const el=doc.querySelector('[data-line="'+key+'"]');if(el)window.scrollBy(0,el.getBoundingClientRect().top-delta)}
+      else if(fresh){window.scrollTo(0,0)}
+    }
     window.wb={
       find(){const sel=window.getSelection().toString().trim();if(sel&&!sel.includes('\\n'))fq.value=sel;
         bar.classList.add('on');hide();fq.focus();fq.select();runFind(false)},
@@ -741,13 +841,26 @@ enum MarkdownReaderPage {
       hideSelection(){hide()},
       selectionAgentTitle(title){pop.querySelector('[data-act=agent]').textContent=title;if(picked)placeSelection()},
       render(html,line,fresh,path=null,revision=null){
-        if(renderedPath!==path)marks=[];
-        renderedPath=path;renderRevision=revision;stopReaderFollow();clearTimeout(scrollTimer);
-        const anchor=fresh?null:topBlock(),key=anchor?anchor.dataset.line:null,delta=anchor?anchor.getBoundingClientRect().top:0;
-        doc.innerHTML=html;decorate();hide();if(bar.classList.contains('on')&&fq.value)runFind(true);
-        if(line!==null&&line!==undefined){wb.scrollToLine(line,false)}
-        else if(key!==null){const el=doc.querySelector('[data-line="'+key+'"]');if(el)window.scrollBy(0,el.getBoundingClientRect().top-delta)}
-        else if(fresh){window.scrollTo(0,0)}},
+        renderPage(line,fresh,path,revision,()=>{doc.innerHTML=html;addCodeTools(doc)})},
+      patch(edits,line,path,revision){
+        renderPage(line,false,path,revision,()=>{
+          const selection=window.getSelection();
+          if(selection&&doc.contains(selection.anchorNode))selection.removeAllRanges();
+          doc.querySelectorAll('.flash').forEach(el=>el.classList.remove('flash'));
+          const children=Array.from(doc.children);
+          for(const [start,removed,html] of edits){
+            const after=children[start+removed]||null;
+            if(removed){
+              const span=document.createRange();span.setStartBefore(children[start]);
+              if(after)span.setEndBefore(after);else span.setEnd(doc,doc.childNodes.length);
+              span.deleteContents();
+            }
+            if(html){
+              const template=document.createElement('template');template.innerHTML=html;
+              addCodeTools(template.content);doc.insertBefore(template.content,after);
+            }
+          }
+        })},
       marks(list){marks=list||[];applyMarks()},
       olds(list){doc.querySelectorAll('.diff-old').forEach(e=>e.remove());document.body.classList.toggle('diff',!!list);if(!list)return;
         const leaves=[...blocks()].filter(e=>e.matches('.table')||(!e.matches('tr')&&!e.querySelector('[data-line]')));
@@ -867,9 +980,15 @@ enum ReaderWebViewPool {
     }
     private static var spare: Prepared?
     private static var refillScheduled = false
+    private static var readerAttached = false
 
     static func warm() { if spare == nil { spare = make() } }
-    static func take() -> Prepared? { defer { spare = nil }; return spare }
+    static func warmIfUnused() { if !readerAttached { warm() } }
+    static func take() -> Prepared? {
+        readerAttached = true
+        defer { spare = nil }
+        return spare
+    }
     /// Builds the next spare once the app is idle, for the next project's editor.
     static func refillLater() {
         guard !refillScheduled else { return }
@@ -889,8 +1008,12 @@ enum ReaderWebViewPool {
         webView.navigationDelegate = tracker
         webView.setValue(false, forKey: "drawsBackground")
         webView.allowsMagnification = true
-        webView.loadHTMLString(MarkdownReaderPage.template, baseURL: URL(string: "\(ProjectFileSchemeHandler.scheme)://local/"))
+        loadTemplate(in: webView)
         return Prepared(webView: webView, files: files, messages: messages, tracker: tracker)
+    }
+
+    static func loadTemplate(in webView: WKWebView) {
+        webView.loadHTMLString(MarkdownReaderPage.template, baseURL: URL(string: "\(ProjectFileSchemeHandler.scheme)://local/"))
     }
 
     /// Remembers that the template finished loading before a reader took the view over.
@@ -900,33 +1023,73 @@ enum ReaderWebViewPool {
     }
 }
 
+struct ReaderBlockEdit: Equatable {
+    let start: Int
+    let removed: Int
+    let html: String
+
+    static func between(_ before: [String], _ after: [String]) -> [Self] {
+        if before.count != after.count {
+            let prefix = zip(before, after).prefix { $0.0 == $0.1 }.count
+            let suffix = zip(before.dropFirst(prefix).reversed(), after.dropFirst(prefix).reversed()).prefix { $0.0 == $0.1 }.count
+            return [Self(start: prefix, removed: before.count - prefix - suffix,
+                         html: after[prefix..<(after.count - suffix)].joined())]
+        }
+        var edits: [Self] = []
+        var i = 0
+        while i < before.count {
+            guard before[i] != after[i] else { i += 1; continue }
+            let start = i
+            repeat { i += 1 } while i < before.count && before[i] != after[i]
+            edits.append(Self(start: start, removed: i - start, html: after[start..<i].joined()))
+        }
+        return edits
+    }
+
+    static func json(from before: [String], to after: [String]) -> String? {
+        let edits = between(before, after)
+        if edits.count == 1, edits[0].removed == before.count { return nil }
+        let payload = edits.map { [$0.start, $0.removed, $0.html] as [Any] }
+        return (try? JSONSerialization.data(withJSONObject: payload)).flatMap { String(data: $0, encoding: .utf8) }
+    }
+}
+
 /// Rendered HTML of recently shown documents, so switching back to one skips the Markdown → HTML pass.
 @MainActor
 enum ReaderRenderCache {
     struct Entry: Sendable {
         let path: String
         let text: String
-        let html: String
+        let blocks: [String]
+        let encodedHTML: String
+        let htmlBytes: Int
         let layout: MarkdownSections
         let starts: [Int]
+        var html: String { blocks.joined() }
+        var bytes: Int { htmlBytes + encodedHTML.utf8.count + text.utf8.count }
     }
-    private static var entries: [Entry] = []
+    private static var entries: [String: Entry] = [:]
+    private static var order: [String] = []
+    private static var bytes = 0
     static func find(path: String, text: String) -> Entry? {
-        guard let index = entries.firstIndex(where: { $0.path == path && $0.text == text }) else { return nil }
-        let entry = entries.remove(at: index)
-        entries.append(entry)
+        guard let entry = entries[path], entry.text == text else { return nil }
+        order.removeAll { $0 == path }
+        order.append(path)
         return entry
     }
     /// Renders off the main thread and keeps the result. A prefetch of the same text already under way is reused.
     static func render(path: String, text: String, priority: TaskPriority) async -> Entry {
         if let cached = find(path: path, text: text) { return cached }
-        let key = path + "\0" + String(text.hashValue)
+        let key = PendingKey(path: path, text: text)
         if let running = inFlight[key] { return await running.value }
         let task = Task.detached(priority: priority) { () -> Entry in
             var options = MarkdownHTML.Options()
             options.documentPath = path
             options.imageSource = { MarkdownReaderPage.imageSource($0, from: path) }
-            return Entry(path: path, text: text, html: MarkdownHTML.render(text, options: options),
+            let blocks = MarkdownHTML.renderBlocks(text, options: options)
+            let html = blocks.joined()
+            return Entry(path: path, text: text, blocks: blocks,
+                         encodedHTML: MarkdownReaderView.Coordinator.json(html), htmlBytes: html.utf8.count,
                          layout: MarkdownOutline.layout(text), starts: MarkdownReaderView.Coordinator.lineStarts(text))
         }
         inFlight[key] = task
@@ -935,7 +1098,11 @@ enum ReaderRenderCache {
         store(entry)
         return entry
     }
-    private static var inFlight: [String: Task<Entry, Never>] = [:]
+    private struct PendingKey: Hashable {
+        let path: String
+        let text: String
+    }
+    private static var inFlight: [PendingKey: Task<Entry, Never>] = [:]
 
     /// Renders documents the reader is likely to open next (changed or open Markdown files), quietly, so the first
     /// open is as fast as a return visit. Only the newest few are kept so prefetching never evicts what is on screen.
@@ -947,11 +1114,13 @@ enum ReaderRenderCache {
     static let maximumPrefetch = 8
 
     static func store(_ entry: Entry) {
-        entries.removeAll { $0.path == entry.path }
-        entries.append(entry)
+        if let previous = entries.updateValue(entry, forKey: entry.path) { bytes -= previous.bytes }
+        bytes += entry.bytes
+        order.removeAll { $0 == entry.path }
+        order.append(entry.path)
         // Bounded by size, not count: a few long documents must not pin many megabytes.
-        while entries.count > 1, entries.reduce(0, { $0 + $1.html.utf8.count + $1.text.utf8.count }) > 12 * 1024 * 1024 || entries.count > 16 {
-            entries.removeFirst()
+        while order.count > 1, bytes > 12 * 1024 * 1024 || order.count > 16 {
+            if let removed = entries.removeValue(forKey: order.removeFirst()) { bytes -= removed.bytes }
         }
     }
 }

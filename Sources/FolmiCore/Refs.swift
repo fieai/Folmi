@@ -10,7 +10,7 @@ extension GitRepository {
         }
     }
 
-    func refObject(_ ref: String, git: GitProcess) throws -> String? {
+    nonisolated func refObject(_ ref: String, git: GitProcess) throws -> String? {
         let result = try git.run(["rev-parse", "--verify", "--quiet", ref], allowFailure: true)
         guard result.status == 0 else { return nil }
         return result.text.trimmingCharacters(in: .whitespacesAndNewlines)

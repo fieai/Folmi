@@ -440,7 +440,7 @@ extension GitRepository {
         guard diff.area == .working, !diff.file.isUntracked else { throw FolmiError.unsupported("只能丢弃工作区里已跟踪文件的改动块。") }
         guard diff.isPartialSupported else { throw FolmiError.unsupported(diff.notice ?? "此文件暂不支持按块丢弃。") }
         let fresh = try makeDiff(for: diff.file, area: .working)
-        guard fresh.fingerprint == diff.fingerprint, fresh.rawPatch == diff.rawPatch else { throw FolmiError.staleSnapshot }
+        guard fresh.snapshotFingerprint == diff.snapshotFingerprint, fresh.fingerprint == diff.fingerprint, fresh.rawPatch == diff.rawPatch else { throw FolmiError.staleSnapshot }
         guard let hunk = fresh.hunks.first(where: { $0.id == hunkID }) else { throw FolmiError.invalidSelection }
         let root = try runner().directory
         let before = try Self.readWorktreeFile(diff.file.path, root: root)

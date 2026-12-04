@@ -14,13 +14,14 @@ struct PullStart {
 extension FolmiModel {
     static let fetchInterval: Duration = .seconds(120)
 
-    /// Fetches once now and then every `fetchInterval` while this project stays open. Quiet: a failure is kept for
+    /// Fetches after startup and then every `fetchInterval` while this project stays open. Quiet: a failure is kept for
     /// the pull sheet, never shown as an alert.
     func startBackgroundFetch() {
         fetchTask?.cancel()
         lastFetch = nil; fetchProblem = nil
         guard autoRefresh, let root = repositoryURL else { return }
-        fetchTask = Task { [weak self] in
+        fetchTask = Task(priority: .utility) { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
             while !Task.isCancelled {
                 await self?.fetchNow(root: root)
                 try? await Task.sleep(for: Self.fetchInterval)

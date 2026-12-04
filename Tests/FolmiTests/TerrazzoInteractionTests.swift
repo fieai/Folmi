@@ -261,7 +261,8 @@ final class TerrazzoInteractionTests: XCTestCase {
 
     /// Each theme's launch mark, with how long its introduction plays.
     private let welcomeThemes: [(FolmiTheme, Double)] = [
-        (.indigo, FolmiGreeting.duration), (.zinc, ZincTrace.duration), (.terrazzo, 1.1), (.pixel, PixelBricks.duration),
+        (.indigo, FolmiGreeting.duration), (.zinc, ZincTrace.duration), (.terrazzo, 1.1),
+        (.pixel, PixelBricks.duration), (.lime, LimeSignal.duration),
     ]
 
     @MainActor

@@ -80,6 +80,16 @@ final class WelcomeMarkTests: XCTestCase {
         }
     }
 
+    func testLimeSignalEntersWithRingAndEndsAtRest() {
+        let start = LimeSignal.frame(at: 0)
+        XCTAssertEqual(start.bodyOpacity, 0)
+        XCTAssertEqual(start.eyes, 0)
+        XCTAssertGreaterThan(LimeSignal.frame(at: 0.35).ringOpacity, 0.5, "the signal ring expands during entrance")
+        XCTAssertGreaterThan(LimeSignal.frame(at: 1.16).eyeHalo, 0.9, "the lime eyes briefly bloom when lighting up")
+        XCTAssertEqual(LimeSignal.frame(at: LimeSignal.duration), .rest)
+        XCTAssertEqual(LimeSignal.frame(at: .infinity), .rest)
+    }
+
     func testRecentRowsReadTheBranchFromHead() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("welcome-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }

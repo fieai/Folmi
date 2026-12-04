@@ -151,12 +151,13 @@ public struct CallGraph: Sendable {
         }
         cache.configs = cache.configs.filter { configs[$0.key] != nil }
 
+        let cachedEntries = cache.entries
         let stamps = sources.map(stamp)
         let work = OutlineWork(count: sources.count)
         DispatchQueue.concurrentPerform(iterations: sources.count) { index in
             guard let current = stamps[index] else { return }
             let path = sources[index]
-            if let saved = cache.entries[path], saved.stamp == current { work.set(index, saved.outline, stamp: current); return }
+            if let saved = cachedEntries[path], saved.stamp == current { work.set(index, saved.outline, stamp: current); return }
             guard let data = try? Data(contentsOf: root.appendingPathComponent(path)) else { return }
             work.set(index, Self.shouldRead(data) ? FileOutline.read(path: path, data: data) : nil, stamp: current)
         }

@@ -7,6 +7,14 @@ import SwiftUI
 extension FolmiModel {
     var currentReviewComments: [ReviewComment] { reviewComments.filter { $0.projectPath == repositoryURL?.path } }
 
+    var currentReviewCommentsByFile: [String: [ReviewComment]] {
+        let revision = reviewCommentsRevision, root = repositoryURL
+        if let cached = reviewCommentsByFile, cached.revision == revision, cached.root == root { return cached.value }
+        let grouped = Dictionary(grouping: currentReviewComments) { $0.area.rawValue + ":" + $0.path }
+        reviewCommentsByFile = (root, revision, grouped)
+        return grouped
+    }
+
     /// The notes that still match the file; outdated ones stay listed but are not sent or copied.
     var sendableReviewComments: [ReviewComment] { currentReviewComments.filter { !$0.outdated } }
 

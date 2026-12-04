@@ -503,10 +503,176 @@ struct PixelBrickMark: View {
     }
 }
 
+// MARK: - 青柠: frosted ink silhouette lit by a lime signal ring
+
+enum LimeSignal {
+    static let duration = 1.65
+
+    struct Frame: Equatable {
+        var ringScale: Double, ringOpacity: Double
+        var bodyScale: Double, bodyLift: Double, bodyOpacity: Double
+        var sheen: Double, eyes: Double, eyeHalo: Double
+        static let rest = Frame(ringScale: 1.08, ringOpacity: 0, bodyScale: 1, bodyLift: 0, bodyOpacity: 1,
+                                sheen: 1.35, eyes: 1, eyeHalo: 0)
+    }
+
+    private static let ringScale = Keyframes([(0, 0.56), (0.85, 1.04), (1.35, 1.08)])
+    private static let ringOpacity = Keyframes([(0, 0), (0.22, 0.9), (0.72, 0.55), (1.35, 0)])
+    private static let bodyScale = Keyframes([(0.12, 0.90), (0.62, 1.015), (0.90, 1.0)])
+    private static let bodyLift = Keyframes([(0.12, 18), (0.62, -3), (0.90, 0)])
+    private static let bodyOpacity = Keyframes([(0.10, 0), (0.48, 1)])
+    private static let sheen = Keyframes([(0.42, -0.35), (1.18, 1.35)])
+    private static let eyes = Keyframes([(0.92, 0), (1.20, 1)])
+    private static let eyeHalo = Keyframes([(0.95, 0), (1.16, 1), (1.65, 0)])
+
+    static func frame(at t: Double) -> Frame {
+        guard t.isFinite else { return .rest }
+        return Frame(ringScale: ringScale(t), ringOpacity: ringOpacity(t),
+                     bodyScale: bodyScale(t), bodyLift: bodyLift(t), bodyOpacity: bodyOpacity(t),
+                     sheen: sheen(t), eyes: eyes(t), eyeHalo: eyeHalo(t))
+    }
+
+    static func draw(_ context: GraphicsContext, size: CGSize, frame: Frame, colors: ThemeColors,
+                     dark: Bool, hover: Double, pointer: CGPoint?) {
+        var c = context
+        let fit = FolmiMark.fit(size)
+        c.concatenate(fit)
+        let signal = (colors.signal ?? colors.accent).color
+        let ink = colors.accent.color
+        let unit = 1 / fit.a
+        let center = CGPoint(x: 274, y: 255)
+
+        // Expanding lime signal ring on entrance.
+        if frame.ringOpacity > 0.005 {
+            let baseRadius: CGFloat = 175 * CGFloat(frame.ringScale)
+            let ringRect = CGRect(x: center.x - baseRadius, y: center.y - baseRadius,
+                                  width: baseRadius * 2, height: baseRadius * 2)
+            var bloom = c
+            bloom.addFilter(.blur(radius: 10))
+            bloom.stroke(Path(ellipseIn: ringRect), with: .color(signal.opacity(frame.ringOpacity * (dark ? 0.45 : 0.6))),
+                         lineWidth: unit * 6)
+            c.stroke(Path(ellipseIn: ringRect), with: .color(signal.opacity(frame.ringOpacity * 0.9)),
+                     lineWidth: unit * 2)
+        }
+
+        // Frosted ink silhouette with a gentle rise and settle.
+        if frame.bodyOpacity > 0.005 {
+            var body = c
+            body.opacity = frame.bodyOpacity
+            body.translateBy(x: 0, y: frame.bodyLift)
+            body.translateBy(x: center.x, y: center.y)
+            body.scaleBy(x: frame.bodyScale, y: frame.bodyScale)
+            body.translateBy(x: -center.x, y: -center.y)
+
+            // Hover rim glow: a crisp lime outline with soft bloom around the silhouette.
+            if hover > 0.005 {
+                var rim = body
+                rim.addFilter(.blur(radius: 8))
+                rim.stroke(FolmiMark.silhouette, with: .color(signal.opacity(hover * (dark ? 0.5 : 0.7))),
+                           style: StrokeStyle(lineWidth: unit * 5, lineJoin: .round))
+                body.stroke(FolmiMark.silhouette, with: .color(signal.opacity(hover * 0.95)),
+                            style: StrokeStyle(lineWidth: unit * 1.8, lineJoin: .round))
+            }
+
+            body.fill(FolmiMark.silhouette, with: .color(ink))
+
+            // Subtle glass rim highlight along the top curve.
+            body.stroke(FolmiMark.highlight,
+                        with: .color(Color.white.opacity(dark ? 0.35 : 0.24)),
+                        style: StrokeStyle(lineWidth: 7, lineCap: .round))
+
+            // Diagonal glass sheen sweeping across the silhouette during entrance, or tracking the pointer on hover.
+            body.drawLayer { layer in
+                layer.clip(to: FolmiMark.silhouette)
+                if frame.sheen > -0.3 && frame.sheen < 1.3 {
+                    let bandX = 120 + CGFloat(frame.sheen) * 320
+                    let start = CGPoint(x: bandX - 48, y: 40)
+                    let end = CGPoint(x: bandX + 48, y: 460)
+                    layer.fill(FolmiMark.silhouette,
+                               with: .linearGradient(Gradient(colors: [.clear, Color.white.opacity(dark ? 0.26 : 0.22), .clear]),
+                                                     startPoint: start, endPoint: end))
+                }
+                if hover > 0.005, let pointer {
+                    let local = pointer.applying(fit.inverted())
+                    layer.fill(FolmiMark.silhouette,
+                               with: .radialGradient(Gradient(colors: [Color.white.opacity((dark ? 0.28 : 0.22) * hover), .clear]),
+                                                     center: local, startRadius: 0, endRadius: 130))
+                }
+            }
+
+            // Signal-lime eyes light up last, with a short bloom that settles to crisp dots.
+            if frame.eyes > 0.005 {
+                let local = pointer.map { $0.applying(fit.inverted()) }
+                let gaze = FolmiGreeting.gaze(toward: local)
+                var eyes = body
+                eyes.translateBy(x: gaze.width * 0.85, y: gaze.height * 0.85)
+                if frame.eyeHalo > 0.005 {
+                    var halo = eyes
+                    halo.addFilter(.blur(radius: 6))
+                    for eye in FolmiMark.eyes {
+                        halo.fill(FolmiMark.eyePath(eye), with: .color(signal.opacity(frame.eyeHalo * 0.85)))
+                    }
+                }
+                for eye in FolmiMark.eyes {
+                    eyes.fill(FolmiMark.eyePath(eye), with: .color(signal.opacity(frame.eyes)))
+                }
+            }
+        }
+    }
+}
+
+private struct LimeSignalCanvas: View, Animatable {
+    let frame: LimeSignal.Frame
+    let colors: ThemeColors
+    let dark: Bool
+    nonisolated var hover: Double
+    let pointer: CGPoint?
+    nonisolated var animatableData: Double {
+        get { hover }
+        set { hover = newValue }
+    }
+
+    var body: some View {
+        Canvas { context, size in
+            LimeSignal.draw(context, size: size, frame: frame, colors: colors, dark: dark, hover: hover, pointer: pointer)
+        }
+    }
+}
+
+struct LimeSignalMark: View {
+    @Environment(\.folmiTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hover = 0.0
+    @State private var pointer: CGPoint?
+
+    var body: some View {
+        let dark = colorScheme == .dark
+        let colors = theme.definition.colors(dark: dark)
+        IntroClock(duration: LimeSignal.duration) { elapsed, _ in
+            LimeSignalCanvas(frame: LimeSignal.frame(at: elapsed), colors: colors, dark: dark,
+                             hover: reduceMotion ? 0 : hover, pointer: reduceMotion ? nil : pointer)
+        }
+        .contentShape(Rectangle())
+        .onContinuousHover { phase in
+            guard !reduceMotion else { return }
+            switch phase {
+            case let .active(location):
+                pointer = location
+                withAnimation(Motion.resolved(.easeOut(duration: 0.18), reduceMotion: reduceMotion)) { hover = 1 }
+            case .ended:
+                withAnimation(Motion.resolved(.easeOut(duration: 0.35), reduceMotion: reduceMotion)) { hover = 0 }
+                pointer = nil
+            }
+        }
+    }
+}
+
 // MARK: - Per theme
 
 /// The launch page's mark: each theme enters with its own signature. 琥珀 greets, 锌莓 traces, 石墨 gathers
-/// mineral grains, 像素 stacks bricks. All play once, then stay still; Reduce Motion shows the last frame.
+/// mineral grains, 像素 stacks bricks, 青柠 lights up a frosted silhouette with a lime signal ring. All play once,
+/// then stay still; Reduce Motion shows the last frame.
 struct WelcomeMark: View {
     @Environment(\.folmiTheme) private var theme
     var body: some View {
@@ -515,6 +681,7 @@ struct WelcomeMark: View {
             case .zinc: ZincTraceMark()
             case .terrazzo: TerrazzoWelcomeMark()
             case .pixel: PixelBrickMark()
+            case .lime: LimeSignalMark()
             default: FolmiGreetingMark()
             }
         }

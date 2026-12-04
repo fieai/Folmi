@@ -36,6 +36,121 @@ private final class Fixture {
 }
 
 final class GitRepositoryTests: XCTestCase {
+    func testReadDoesNotBlockAnotherReadOrReleaseTwoWritesFromOneSnapshot() async throws {
+        let f = try Fixture()
+        try f.initial()
+        try f.write("a.txt", "a\n")
+        try f.write("b.txt", "b\n")
+        let state = try await f.repo.load()
+
+        let entered = expectation(description: "first read is in progress")
+        let release = DispatchSemaphore(value: 0)
+        let slowRead = Task {
+            try await f.repo.read { _ in
+                entered.fulfill()
+                return release.wait(timeout: .now() + 5) == .success
+            }
+        }
+        await fulfillment(of: [entered], timeout: 3)
+        let second = try await f.repo.latestCommitMessage()
+        release.signal()
+        let wasStillWaiting = try await slowRead.value
+        XCTAssertEqual(second.trimmingCharacters(in: .newlines), "Initial")
+        XCTAssertTrue(wasStillWaiting)
+
+        let repository = f.repo
+        let successes = await withTaskGroup(of: Bool.self, returning: Int.self) { group in
+            for file in state.files {
+                group.addTask {
+                    (try? await repository.stage(file, expectedFingerprint: state.fingerprint)) != nil
+                }
+            }
+            var successes = 0
+            for await succeeded in group where succeeded { successes += 1 }
+            return successes
+        }
+        XCTAssertEqual(successes, 1)
+    }
+
+    func testIdenticalIndexReplacementKeepsFingerprintButAnIndexEditDoesNot() async throws {
+        let f = try Fixture()
+        try f.initial()
+        let before = try await f.repo.load()
+        let index = f.directory.appendingPathComponent(".git/index")
+        let bytes = try Data(contentsOf: index)
+        try bytes.write(to: index, options: .atomic)
+        let replaced = try await f.repo.load(reusing: before)
+        XCTAssertEqual(replaced.fingerprint, before.fingerprint)
+
+        // This index flag can change without appearing in porcelain status.
+        try f.git(["update-index", "--assume-unchanged", "--", "sample.txt"])
+        let edited = try await f.repo.load(reusing: replaced)
+        XCTAssertEqual(edited.files, replaced.files)
+        XCTAssertNotEqual(edited.fingerprint, replaced.fingerprint)
+    }
+
+    func testDiffRevisionIsPerFileButPartialWritesStillRequireWholeSnapshot() async throws {
+        let f = try Fixture()
+        try f.initial()
+        try f.write("sample.txt", "one\nTWO\nthree\nfour\nfive\nsix\n")
+        try f.write("extra.txt", "aaa\n")
+        let state = try await f.repo.load()
+        let file = try XCTUnwrap(state.files.first { $0.path == "sample.txt" })
+        let extra = try XCTUnwrap(state.files.first { $0.path == "extra.txt" })
+        let diff = try await f.repo.diff(for: file, area: .working, snapshotFingerprint: state.fingerprint)
+
+        let url = f.directory.appendingPathComponent(extra.path)
+        let date = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date)
+        try f.write(extra.path, "bbb\n")
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+        let next = try await f.repo.load(reusing: state)
+        let same = try XCTUnwrap(next.files.first { $0.path == file.path })
+        XCTAssertEqual(same.revision, file.revision)
+        XCTAssertNotEqual(next.files.first { $0.path == extra.path }?.revision, extra.revision)
+        XCTAssertNotEqual(next.fingerprint, state.fingerprint)
+        let newDiff = try await f.repo.diff(for: same, area: .working, snapshotFingerprint: next.fingerprint)
+        XCTAssertEqual(newDiff.fingerprint, diff.fingerprint)
+        let hunk = try XCTUnwrap(diff.hunks.first)
+        do {
+            try await f.repo.apply(diff: diff, hunkID: hunk.id)
+            XCTFail("An unrelated edit must still invalidate the old action")
+        } catch FolmiError.staleSnapshot { }
+        try await f.repo.apply(diff: diff.bound(to: next.fingerprint), hunkID: hunk.id)
+        XCTAssertTrue(try f.index().contains("TWO"))
+    }
+
+    func testFileRevisionIncludesRelevantAttributes() async throws {
+        let f = try Fixture()
+        try f.initial("sub/sample.txt", "first\n")
+        try f.write("sub/sample.txt", "second\n")
+        let before = try await f.repo.load()
+        let file = try XCTUnwrap(before.files.first)
+        try f.write("sub/.gitattributes", "*.txt -diff\n")
+        let after = try await f.repo.load(reusing: before)
+        let changed = try XCTUnwrap(after.files.first(where: { $0.path == file.path }))
+        XCTAssertNotEqual(changed.revision, file.revision)
+        let diff = try await f.repo.diff(for: changed, area: .working, snapshotFingerprint: after.fingerprint)
+        XCTAssertTrue(diff.isBinary)
+    }
+
+    func testBatchedDiffUsesExactPathsAndMatchesSingleReads() async throws {
+        let f = try Fixture()
+        let paths = ["sample.txt", "文件 space\nname.txt", "binary.bin"]
+        for path in paths { try f.write(path, "first\n") }
+        try f.git(["add", "--"] + paths)
+        try f.git(["commit", "-m", "Initial"])
+        for path in paths { try f.write(path, path == "binary.bin" ? "\0new" : "changed\ndiff --git embedded\n") }
+        try f.write("untracked.txt", "hello\n")
+        let state = try await f.repo.load()
+        let diffs = try await f.repo.diffs(for: state.files, area: .working, snapshotFingerprint: state.fingerprint)
+        XCTAssertEqual(Set(diffs.keys), Set(paths + ["untracked.txt"]))
+        for file in state.files {
+            let one = try await f.repo.diff(for: file, area: .working, snapshotFingerprint: state.fingerprint)
+            XCTAssertEqual(diffs[file.path]?.rawPatch, one.rawPatch, file.path)
+            XCTAssertEqual(diffs[file.path]?.fingerprint, one.fingerprint, file.path)
+        }
+    }
+
     func testUnbornStageAndUnstagePreserveEditedWorktree() async throws {
         let f = try Fixture()
         try f.write("new.txt", "first\n")
@@ -462,6 +577,11 @@ final class GitRepositoryTests: XCTestCase {
         // Status rewrites the index in this mode; the fingerprint must still stay put between reads…
         let again = try await f.repo.load()
         XCTAssertEqual(again.fingerprint, fast.fingerprint)
+        let index = f.directory.appendingPathComponent(".git/index").path
+        let beforeQuietRefresh = try FileStamp(index)
+        let quiet = try await f.repo.load(reusing: again, refreshMonitorIndex: false)
+        XCTAssertEqual(quiet.fingerprint, again.fingerprint)
+        XCTAssertEqual(try FileStamp(index), beforeQuietRefresh, "a watcher refresh must not replace the index")
         // …and still notice staging.
         try f.git(["add", "--", "sample.txt"])
         let staged = try await f.repo.load()

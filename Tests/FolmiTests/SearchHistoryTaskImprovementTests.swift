@@ -132,7 +132,7 @@ final class HistoryContinuationTests: XCTestCase {
         XCTAssertEqual(model.selectedCommitID, selected)
         XCTAssertEqual(model.commitDetail?.id, selected)
         XCTAssertFalse(model.historyHasMore)
-        XCTAssertEqual(model.historyRows.count, model.history.count)
+        XCTAssertEqual(Set(model.historyRowsByID.keys), Set(model.history.map(\.id)))
         let limit = model.historyRequestedLimit
         await model.loadMoreHistory()
         XCTAssertEqual(model.historyRequestedLimit, limit)

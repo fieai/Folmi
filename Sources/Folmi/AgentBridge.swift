@@ -72,7 +72,8 @@ extension FolmiModel {
     func handleFolmiLink(_ url: URL) {
         guard let link = MCPServer.parse(url) else { return }
         guard !gitStartupState.blocksGit else { pendingFolmiLink = url; return }
-        NSApp?.activate(ignoringOtherApps: true)
+        if let delegate = FolmiAppDelegate.shared { delegate.showMainWindow() }
+        else { NSApp?.activate(ignoringOtherApps: true) }
         if busy {
             // A URL can arrive while the app restores its last project or runs a Git operation.
             afterLinkLoad { $0.handleFolmiLink(url) }

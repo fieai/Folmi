@@ -42,8 +42,13 @@ struct NativeCodeEditor: NSViewRepresentable {
     @Binding var syntaxStatus: String
     /// The editor column this editor sits in, so a reader hand-off never reaches its neighbour.
     var column: UUID?
+    var tracksDocumentRevision = false
     @Environment(\.colorScheme) private var colorScheme
     private var effectiveDark: Bool { colorScheme == .dark }
+    private var textRevision: UUID? {
+        guard tracksDocumentRevision else { return nil }
+        return workspace.documents.first { $0.id == documentID }?.textRevision
+    }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> EditorContainer {
@@ -72,6 +77,13 @@ struct NativeCodeEditor: NSViewRepresentable {
         container.isHidden = behindReader
         let coordinator = context.coordinator
         coordinator.editor = editor; coordinator.documentID = documentID; coordinator.ruler = ruler
+        ruler.liveLineStarts = { [weak coordinator, weak editor] in
+            guard let coordinator, let editor else { return nil }
+            let index = coordinator.lineIndex(for: editor)
+            return index.hasCarriageReturns ? nil : index.starts
+        }
+        coordinator.loadedTextRevision = textRevision
+        editor.textStorage?.delegate = coordinator
         container.onLayout = { [weak coordinator, weak scroll] in
             guard let coordinator, let scroll, let editor = coordinator.editor as? EditorTextView, !coordinator.isDismantled else { return }
             if abs(coordinator.lastContentWidth - scroll.contentSize.width) > 0.5 {
@@ -137,7 +149,8 @@ struct NativeCodeEditor: NSViewRepresentable {
         // AppKit reports no text change until an input-method composition is committed, so the binding lags behind the
         // marked text. Writing the binding back during composition would discard it (pinyin, kana, etc.).
         let composing = editor.hasMarkedText()
-        let changedText = editor.string != text && !composing
+        let revision = textRevision
+        let changedText = !composing && (revision.map { $0 != coordinator.loadedTextRevision } ?? (editor.string != text))
         coordinator.parent = self
         coordinator.isUpdating = true
         // Behind the reading view the source is invisible: loading the text, laying it out, styling and marking it
@@ -159,13 +172,11 @@ struct NativeCodeEditor: NSViewRepresentable {
             // Opening or switching a file cross-fades from the old text instead of cutting to it.
             if switched { container.crossFade() }
             coordinator.deferredLoad = false
-            editor.string = text
-            coordinator.ruler?.textChanged()
+            coordinator.replaceText(in: editor, with: text, revision: revision)
         } else if changedText {
             let selection = editor.selectedRange()
-            editor.string = text
+            coordinator.replaceText(in: editor, with: text, revision: revision)
             editor.setSelectedRange(EditorTextPosition.clamp(selection, in: text))
-            coordinator.ruler?.textChanged()
         }
         if deferLoad {
         } else if changedPresentation || switched || loadNow {
@@ -213,6 +224,9 @@ struct NativeCodeEditor: NSViewRepresentable {
         editor.layoutManager?.backgroundLayoutEnabled = !behindReader
         coordinator.ruler?.needsDisplay = true
         coordinator.updateActive(!(Self.isMarkdownPath(documentID) && workspace.isReading(column: column)), container: container, switched: switched)
+        if PerfLog.measuringUI, !behindReader, column == nil || column == workspace.columns.activeID {
+            PerfLog.registerEditor(editor, root: workspace.root, column: column ?? workspace.columns.activeID, path: documentID)
+        }
     }
     static func isMarkdownPath(_ path: String) -> Bool { ["md", "markdown", "mdown"].contains((path as NSString).pathExtension.lowercased()) }
     static func dismantleNSView(_ container: EditorContainer, coordinator: Coordinator) {
@@ -239,6 +253,7 @@ struct NativeCodeEditor: NSViewRepresentable {
         coordinator.highlighter.editor = nil; coordinator.highlighter.onStatus = nil
         (coordinator.editor as? EditorTextView)?.toggleMarkdown = nil
         coordinator.editor?.delegate = nil
+        coordinator.editor?.textStorage?.delegate = nil
         coordinator.editor = nil
     }
     private func configure(editor: EditorTextView, scroll: NSScrollView) {
@@ -323,7 +338,7 @@ struct NativeCodeEditor: NSViewRepresentable {
             scroll.reflectScrolledClipView(scroll.contentView)
         }
     }
-    @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
+    @MainActor final class Coordinator: NSObject, NSTextViewDelegate, NSTextStorageDelegate {
         var parent: NativeCodeEditor
         weak var editor: NSTextView?
         weak var ruler: EditorLineRuler?
@@ -344,7 +359,41 @@ struct NativeCodeEditor: NSViewRepresentable {
         var undoManagers: [String: UndoManager] = [:]
         var currentUndoManager = UndoManager()
         let highlighter = EditorSyntaxHighlighter()
+        var loadedTextRevision: UUID?
+        private var pendingTextEdits: [EditorTextEdit] = []
+        private var lines: EditorLineIndex?
         init(_ parent: NativeCodeEditor) { self.parent = parent }
+
+        func replaceText(in editor: NSTextView, with text: String, revision: UUID?) {
+            editor.textStorage?.delegate = nil
+            editor.string = text
+            editor.textStorage?.delegate = self
+            loadedTextRevision = revision
+            pendingTextEdits.removeAll(keepingCapacity: true)
+            lines = nil
+            ruler?.textChanged()
+        }
+
+        nonisolated func textStorage(_ storage: NSTextStorage, didProcessEditing mask: NSTextStorageEditActions,
+                                     range: NSRange, changeInLength delta: Int) {
+            // The storage belongs to an NSTextView and delivers its edits synchronously on the UI thread.
+            guard Thread.isMainThread, mask.contains(.editedCharacters),
+                  range.location != NSNotFound, NSMaxRange(range) <= storage.length, range.length >= delta else { return }
+            let edit = EditorTextEdit(range: NSRange(location: range.location, length: range.length - delta),
+                                      replacement: storage.mutableString.substring(with: range))
+            MainActor.assumeIsolated {
+                guard !isDismantled, !isUpdating else { return }
+                pendingTextEdits.append(edit)
+                lines?.apply(edit)
+            }
+        }
+
+        func lineIndex(for editor: NSTextView) -> EditorLineIndex {
+            if let lines { return lines }
+            let index = EditorLineIndex(editor.string)
+            lines = index
+            return index
+        }
         func deferConfiguration(scroll: NSScrollView) {
             pendingConfiguration?.cancel()
             pendingConfiguration = Task { @MainActor [weak self, weak scroll] in
@@ -429,8 +478,7 @@ struct NativeCodeEditor: NSViewRepresentable {
             let height = max(scroll.contentSize.height, layout.usedRect(for: container).maxY + editor.textContainerInset.height * 2)
             let size = NSSize(width: max(editor.frame.width, scroll.contentSize.width), height: height)
             if size != editor.frame.size { editor.setFrameSize(size) }
-            let starts = MarkdownReaderView.Coordinator.lineStarts(editor.string)
-            let location = starts[max(0, min(line, starts.count - 1))]
+            let location = lineIndex(for: editor).offset(forLine: line)
             let glyphs = layout.glyphRange(forCharacterRange: NSRange(location: location, length: 0), actualCharacterRange: nil)
             let y: CGFloat
             if line == 0 || layout.numberOfGlyphs == 0 {
@@ -465,8 +513,7 @@ struct NativeCodeEditor: NSViewRepresentable {
             let y = max(0, scroll.contentView.bounds.minY - editor.textContainerOrigin.y + 4)
             let glyph = layout.glyphIndex(for: NSPoint(x: 0, y: y), in: textContainer)
             let character = layout.characterIndexForGlyph(at: glyph)
-            let starts = MarkdownReaderView.Coordinator.lineStarts(editor.string)
-            return starts.lastIndex { $0 <= character } ?? 0
+            return lineIndex(for: editor).line(at: character)
         }
 
         func recordState() {
@@ -557,7 +604,15 @@ struct NativeCodeEditor: NSViewRepresentable {
         }
         func textDidChange(_ notification: Notification) {
             guard !isDismantled, !isUpdating, let editor = notification.object as? NSTextView else { return }
-            parent.text = editor.string
+            if let loadedTextRevision, !pendingTextEdits.isEmpty,
+               let updated = parent.workspace.updateText(id: parent.documentID, from: loadedTextRevision, edits: pendingTextEdits) {
+                self.loadedTextRevision = updated
+            } else {
+                parent.text = editor.string
+                loadedTextRevision = parent.textRevision
+                if pendingTextEdits.isEmpty { lines = nil }
+            }
+            pendingTextEdits.removeAll(keepingCapacity: true)
             ruler?.textChanged()
             recordState(); style(); scheduleMarks()
             textChangedForNote()
@@ -781,12 +836,49 @@ struct NativeCodeEditor: NSViewRepresentable {
     }
 }
 
+/// TextKit's offsets are UTF-16. Keeping the untouched prefix avoids rescanning the document while following a reader.
+struct EditorLineIndex {
+    private(set) var starts: [Int]
+    private(set) var hasCarriageReturns: Bool
+
+    init(_ text: String) {
+        starts = MarkdownReaderView.Coordinator.lineStarts(text)
+        hasCarriageReturns = text.utf8.contains(13)
+    }
+
+    func offset(forLine line: Int) -> Int { starts[max(0, min(line, starts.count - 1))] }
+
+    func line(at offset: Int) -> Int {
+        var low = 0, high = starts.count
+        while low < high {
+            let middle = (low + high) / 2
+            if starts[middle] <= offset { low = middle + 1 } else { high = middle }
+        }
+        return max(0, low - 1)
+    }
+
+    mutating func apply(_ edit: EditorTextEdit) {
+        let lower = line(at: edit.range.location) + 1
+        let upper = line(at: NSMaxRange(edit.range)) + 1
+        let inserted = MarkdownReaderView.Coordinator.lineStarts(edit.replacement)
+        let delta = edit.replacement.utf16.count - edit.range.length
+        if delta != 0 {
+            for i in upper..<starts.count { starts[i] += delta }
+        }
+        if lower != upper || inserted.count > 1 {
+            starts.replaceSubrange(lower..<upper, with: inserted.dropFirst().map { edit.range.location + $0 })
+        }
+        if !hasCarriageReturns { hasCarriageReturns = edit.replacement.utf8.contains(13) }
+    }
+}
+
 final class EditorLineRuler: NSView {
     weak var textView: NSTextView?
     var palette: EditorPalette?
     let ruleThickness: CGFloat = 46
     var marks = GutterDiff.Marks() { didSet { if marks != oldValue { needsDisplay = true } } }
     var onClickLine: ((Int, NSRect) -> Void)?
+    var liveLineStarts: (() -> [Int]?)?
     /// UTF-16 offsets where each line starts, rebuilt lazily after the text changes. Drawing starts at the first visible
     /// line instead of walking the document from its top on every scroll frame.
     private var lineStarts: [Int]?
@@ -812,7 +904,7 @@ final class EditorLineRuler: NSView {
         return result
     }
     /// The 0-based line holding `location`.
-    private func line(at location: Int, in starts: [Int]) -> Int {
+    private func line(at location: Int, in starts: ArraySlice<Int>) -> Int {
         var low = 0, high = starts.count
         while low < high {
             let middle = (low + high) / 2
@@ -833,17 +925,17 @@ final class EditorLineRuler: NSView {
     override var isFlipped: Bool { true }
     static let labelFont = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
     override func draw(_ rect: NSRect) {
-        guard let editor = textView, let layout = editor.layoutManager, let container = editor.textContainer else { return }
+        guard let editor = textView, let layout = editor.layoutManager, let container = editor.textContainer,
+              let text = editor.textStorage?.mutableString else { return }
         (palette?.gutter ?? NSColor.controlBackgroundColor).setFill()
         bounds.fill()
         let visible = editor.visibleRect
         let origin = editor.textContainerOrigin
-        let text = editor.string as NSString
         let attributes: [NSAttributedString.Key: Any] = [
             .font: Self.labelFont,
             .foregroundColor: palette?.comment ?? NSColor.secondaryLabelColor
         ]
-        let lineStarts = starts(text)
+        let lineStarts = displayedLineStarts(text)
         // Start at the first line in view; nothing above it is drawn.
         let top = NSRect(x: 0, y: visible.minY - origin.y, width: max(1, container.size.width), height: 1)
         let firstGlyph = layout.glyphRange(forBoundingRect: top, in: container).location
@@ -886,6 +978,13 @@ final class EditorLineRuler: NSView {
         _ = container
     }
 
+    private func displayedLineStarts(_ text: NSString) -> ArraySlice<Int> {
+        if let cached = liveLineStarts?() {
+            return cached.dropLast(cached.count > 1 && cached.last == text.length ? 1 : 0)
+        }
+        return starts(text)[...]
+    }
+
     private func drawMark(line: Int, y: CGFloat, lineRange: NSRange, layout: NSLayoutManager, container: NSTextContainer) {
         if let kind = marks.lineKinds[line] {
             // A wrapped line spans several fragments; mark all of them.
@@ -919,7 +1018,7 @@ final class EditorLineRuler: NSView {
             line = text.length == 0 ? 0 : starts(text).count - (text.hasSuffix("\n") ? 0 : 1)
         } else {
             let character = min(layout.characterIndexForGlyph(at: layout.glyphIndex(for: textPoint, in: container)), text.length)
-            line = self.line(at: character, in: starts(text))
+            line = self.line(at: character, in: displayedLineStarts(text))
         }
         onClickLine?(line, NSRect(x: 0, y: point.y - 6, width: ruleThickness, height: 12))
     }

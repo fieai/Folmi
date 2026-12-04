@@ -19,22 +19,37 @@ public struct CommitNode: Identifiable, Hashable, Sendable {
 
     /// Parses `git log -z --format=%H%x00%P%x00%h%x00%an%x00%ae%x00%at%x00%D%x00%s`.
     /// With `-z` each commit ends in NUL as well, so every record is eight fields.
-    static func parse(_ text: String) -> [CommitNode] {
-        let fields = text.components(separatedBy: "\0")
-        var result: [CommitNode] = []
-        var index = 0
-        while index + 7 < fields.count {
-            let id = fields[index].trimmingCharacters(in: .whitespacesAndNewlines)
-            if !id.isEmpty {
-                let refs = fields[index + 6].components(separatedBy: ", ").filter { !$0.isEmpty }
+    static func parse(_ bytes: Data) -> [CommitNode] {
+        bytes.withUnsafeBytes { raw in
+            let data = raw.bindMemory(to: UInt8.self)
+            var result: [CommitNode] = []
+            var fields = [Range<Int>](repeating: 0..<0, count: 8)
+            var field = 0, start = 0
+
+            func appendCommit() {
+                func text(_ index: Int) -> String { String(decoding: data[fields[index]], as: UTF8.self) }
+                let id = text(0).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !id.isEmpty else { return }
+                let decorations = text(6)
+                let refs = decorations.isEmpty ? [] : decorations.components(separatedBy: ", ").filter { !$0.isEmpty }
                 result.append(CommitNode(
-                    id: id, parents: fields[index + 1].split(separator: " ").map(String.init), shortID: fields[index + 2],
-                    author: fields[index + 3], email: fields[index + 4],
-                    date: Date(timeIntervalSince1970: TimeInterval(fields[index + 5]) ?? 0), refs: refs, subject: fields[index + 7]))
+                    id: id, parents: text(1).split(separator: " ").map(String.init), shortID: text(2),
+                    author: text(3), email: text(4),
+                    date: Date(timeIntervalSince1970: TimeInterval(text(5)) ?? 0), refs: refs, subject: text(7)))
             }
-            index += 8
+
+            for index in data.indices where data[index] == 0 {
+                fields[field] = start..<index
+                field += 1
+                start = index + 1
+                if field == fields.count { appendCommit(); field = 0 }
+            }
+            if field == fields.count - 1 {
+                fields[field] = start..<data.count
+                appendCommit()
+            }
+            return result
         }
-        return result
     }
 }
 
@@ -60,54 +75,64 @@ public struct CommitGraphRow: Equatable, Sendable {
 public enum CommitGraph {
     /// Lanes stay where they are while in use and a freed lane is reused, so branches do not shift sideways.
     public static func layout(_ commits: [CommitNode]) -> [CommitGraphRow] {
-        var lanes: [String?] = []          // the commit each lane is heading for
-        var colors: [Int] = []
-        var nextColor = 0
-        func allocate(_ id: String, preferAfter: Int) -> Int {
+        var layout = Layout()
+        return layout.append(commits)
+    }
+
+    /// Keeps the lanes at the page boundary so the next page starts where the previous one stopped.
+    public struct Layout: Sendable {
+        public init() {}
+
+        private var lanes: [String?] = []          // the commit each lane is heading for
+        private var colors: [Int] = []
+        private var nextColor = 0
+        private mutating func allocate(_ id: String, preferAfter: Int) -> Int {
             let slot = lanes.indices.first { $0 > preferAfter && lanes[$0] == nil } ?? lanes.indices.first { lanes[$0] == nil }
             if let slot { lanes[slot] = id; colors[slot] = nextColor; nextColor += 1; return slot }
             lanes.append(id); colors.append(nextColor); nextColor += 1
             return lanes.count - 1
         }
 
-        var rows: [CommitGraphRow] = []
-        rows.reserveCapacity(commits.count)
-        for commit in commits {
-            var lines: [CommitGraphRow.Line] = []
-            let before = lanes
-            let incoming = lanes.indices.filter { lanes[$0] == commit.id }
-            // A branch tip nobody pointed at yet gets a lane of its own and no line from above.
-            let lane = incoming.first ?? allocate(commit.id, preferAfter: -1)
-            let color = colors[lane]
-            // Upper half: lanes arriving at this commit bend into it.
-            for index in incoming { lines.append(.init(from: index, to: lane, color: colors[index], half: .upper)) }
-            for index in incoming where index != lane { lanes[index] = nil }
+        public mutating func append(_ commits: [CommitNode]) -> [CommitGraphRow] {
+            var rows: [CommitGraphRow] = []
+            rows.reserveCapacity(commits.count)
+            for commit in commits {
+                var lines: [CommitGraphRow.Line] = []
+                let before = lanes
+                let incoming = lanes.indices.filter { lanes[$0] == commit.id }
+                // A branch tip nobody pointed at yet gets a lane of its own and no line from above.
+                let lane = incoming.first ?? allocate(commit.id, preferAfter: -1)
+                let color = colors[lane]
+                // Upper half: lanes arriving at this commit bend into it.
+                for index in incoming { lines.append(.init(from: index, to: lane, color: colors[index], half: .upper)) }
+                for index in incoming where index != lane { lanes[index] = nil }
 
-            // Lower half: the first parent continues this lane; other parents join an existing lane or open one.
-            if let first = commit.parents.first {
-                lanes[lane] = first
-                lines.append(.init(from: lane, to: lane, color: color, half: .lower))
-            } else {
-                lanes[lane] = nil
-            }
-            for parent in commit.parents.dropFirst() {
-                if let existing = lanes.indices.first(where: { lanes[$0] == parent && $0 != lane }) {
-                    lines.append(.init(from: lane, to: existing, color: colors[existing], half: .lower))
+                // Lower half: the first parent continues this lane; other parents join an existing lane or open one.
+                if let first = commit.parents.first {
+                    lanes[lane] = first
+                    lines.append(.init(from: lane, to: lane, color: color, half: .lower))
                 } else {
-                    let slot = allocate(parent, preferAfter: lane)
-                    lines.append(.init(from: lane, to: slot, color: colors[slot], half: .lower))
+                    lanes[lane] = nil
                 }
+                for parent in commit.parents.dropFirst() {
+                    if let existing = lanes.indices.first(where: { lanes[$0] == parent && $0 != lane }) {
+                        lines.append(.init(from: lane, to: existing, color: colors[existing], half: .lower))
+                    } else {
+                        let slot = allocate(parent, preferAfter: lane)
+                        lines.append(.init(from: lane, to: slot, color: colors[slot], half: .lower))
+                    }
+                }
+                // Lanes heading elsewhere pass straight through.
+                for index in before.indices where before[index] != nil && before[index] != commit.id && lanes[index] == before[index] {
+                    lines.append(.init(from: index, to: index, color: colors[index], half: .full))
+                }
+                let used = max(lanes.lastIndex { $0 != nil }.map { $0 + 1 } ?? 0,
+                               before.lastIndex { $0 != nil }.map { $0 + 1 } ?? 0, lane + 1)
+                rows.append(CommitGraphRow(lane: lane, color: color, lines: lines, width: used))
+                while lanes.last == .some(nil) { lanes.removeLast(); colors.removeLast() }
             }
-            // Lanes heading elsewhere pass straight through.
-            for index in before.indices where before[index] != nil && before[index] != commit.id && lanes[index] == before[index] {
-                lines.append(.init(from: index, to: index, color: colors[index], half: .full))
-            }
-            let used = max(lanes.lastIndex { $0 != nil }.map { $0 + 1 } ?? 0,
-                           before.lastIndex { $0 != nil }.map { $0 + 1 } ?? 0, lane + 1)
-            rows.append(CommitGraphRow(lane: lane, color: color, lines: lines, width: used))
-            while lanes.last == .some(nil) { lanes.removeLast(); colors.removeLast() }
+            return rows
         }
-        return rows
     }
 }
 
@@ -127,6 +152,8 @@ public struct CommitDetail: Identifiable, Sendable, Equatable {
     public let committer: String
     public let committerDate: Date
     public let files: [CommitFileChange]
+    var comparisonBase: String?
+    var comparesCommits = false
     public init(id: String, message: String, committer: String, committerDate: Date, files: [CommitFileChange]) {
         self.id = id; self.message = message; self.committer = committer; self.committerDate = committerDate; self.files = files
     }

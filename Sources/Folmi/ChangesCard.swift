@@ -89,10 +89,11 @@ struct TreePane: View {
                 Label(error, systemImage: "exclamationmark.triangle").themedFont(.caption, points: 10).foregroundStyle(.secondary).padding(12)
                 Spacer(minLength: 0)
             } else if let tree = model.projectTree {
+                let indicators = model.fileChangeIndicators
                 ProjectFileTreeView(nodes: tree.roots, query: query,
                                     selectedPath: model.content == .editor ? model.editorChrome?.selected : model.selectedFileID,
-                                    changedPaths: Set(model.snapshot?.files.map(\.path) ?? []), busy: model.busy,
-                                    onOpen: model.editPath, changeCodes: model.changeCodes, taskCounts: model.taskCounts,
+                                    changedPaths: indicators.paths, busy: model.busy,
+                                    onOpen: model.editPath, changeCodes: indicators.codes, taskCounts: model.taskCounts,
                                     root: model.repositoryURL,
                                     onShowChanges: model.showChanges(ofPath:), onShowHistory: model.showFileHistory,
                                     onTerminalHere: model.openTerminal(at:isDirectory:),

@@ -22,7 +22,16 @@ extension FolmiModel {
         gitCheckRunning = true
         gitStartupState = .checking
         gitInstallMessage = nil
+        let snapshotRead: SnapshotCache.Read?
+        if !startupResumed, snapshot == nil, let path = preferences.selectedProjectPath {
+            snapshotRead = SnapshotCache.Read(root: URL(fileURLWithPath: path).standardizedFileURL.path,
+                                              appDirectory: store.url.deletingLastPathComponent())
+        } else {
+            snapshotRead = nil
+        }
+        PerfLog.mark("launch.gitCheckStart")
         let result = await Task.detached(priority: .userInitiated, operation: probe).value
+        PerfLog.mark("launch.gitCheckReady")
         gitStartupState = .checked(result)
         gitCheckRunning = false
         guard result.isReady else { return }
@@ -37,9 +46,9 @@ extension FolmiModel {
         if CommandLine.arguments.contains("--demo"), projects.isEmpty, snapshot == nil, !busy {
             loadDemo()
         } else {
-            let reader = restoresMarkdownReader
-            restoreStartup()
-            if reader { ReaderWebViewPool.warm() }
+            // Restoring the project lets SwiftUI create its reader on demand. Warming
+            // WebKit here would occupy the main actor before the restored snapshot can land.
+            restoreStartup(snapshotRead: snapshotRead)
         }
     }
 

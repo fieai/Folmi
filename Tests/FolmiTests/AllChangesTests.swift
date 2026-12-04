@@ -46,6 +46,38 @@ final class AllChangesTests: XCTestCase {
     }
 
     @MainActor
+    func testPageCacheUpdatesForLedgerTurnAndDiffChanges() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("Folmi-AllChanges-Cache-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        cleanupURLs.append(directory)
+        let model = FolmiModel(store: WorkspaceStore(url: directory.appendingPathComponent("workspace.json")), autoRefresh: false)
+        let working = diff("a", .working, hunks: 2)
+        let staged = diff("a", .staged, hunks: 1)
+        let other = diff("b", .working, hunks: 1)
+        model.allChanges = [staged, working, other]
+        let page = model.visibleAllChangesPage
+        XCTAssertTrue(model.visibleAllChangesPage === page)
+        XCTAssertEqual(page.stops(collapsed: ["working:a"]).count, 3)
+        XCTAssertEqual(page.stops(collapsed: []).count, 4)
+        XCTAssertEqual(model.reviewProgress(in: page).tally, ReviewTally(hunks: 4, seen: 0))
+        model.markSeen(working.hunks[0], in: working)
+        let progress = model.reviewProgress(in: page)
+        XCTAssertEqual(progress.seenHunks[working.allChangesKey], [working.hunks[0].id])
+        XCTAssertNil(progress.seenHunks[staged.allChangesKey])
+        XCTAssertEqual(progress.tally, ReviewTally(hunks: 4, seen: 1))
+        model.aiBatches = [AIBatch(id: "turn", session: "session", started: Date(), paths: ["b"])]
+        model.turnFilter = "turn"
+        XCTAssertEqual(model.visibleAllChangesPage.keys, [other.allChangesKey])
+        model.aiBatches[0].paths = ["a"]
+        XCTAssertEqual(model.visibleAllChangesPage.keys, [staged.allChangesKey, working.allChangesKey])
+        model.turnFilter = nil
+        XCTAssertTrue(model.visibleAllChangesPage === page)
+        model.allChanges = [other]
+        XCTAssertFalse(model.visibleAllChangesPage === page)
+        XCTAssertEqual(model.reviewTally, ReviewTally(hunks: 1, seen: 0))
+    }
+
+    @MainActor
     func testPageListsStagedThenUnstagedAndFollowsStaging() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("Folmi-AllChanges-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
