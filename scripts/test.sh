@@ -38,10 +38,16 @@ function check_test_ptys() {
 }
 trap check_test_ptys EXIT
 
-if command -v timeout >/dev/null; then timeout "$limit" swift test "$@"
-elif command -v gtimeout >/dev/null; then gtimeout "$limit" swift test "$@"
+# Queued behind other Swift builds and tests, at utility QoS with at most FOLMI_SWIFT_JOBS compiler jobs.
+# Test classes run in FOLMI_TEST_WORKERS processes at a time (4 by default; 1 runs them one by one). Their windows stay
+# off the screen (Tests/FolmiTestWindows), so parallel workers do not fight over what is shown.
+workers="${FOLMI_TEST_WORKERS:-4}"
+limited=(./scripts/swift-limited.sh swift test --jobs "${FOLMI_SWIFT_JOBS:-4}")
+(( workers > 1 )) && limited+=(--parallel --num-workers "$workers")
+if command -v timeout >/dev/null; then timeout "$limit" "${limited[@]}" "$@"
+elif command -v gtimeout >/dev/null; then gtimeout "$limit" "${limited[@]}" "$@"
 else
-  swift test "$@" & pid=$!
+  "${limited[@]}" "$@" & pid=$!
   ( sleep "$limit"; kill -TERM $pid 2>/dev/null ) & watchdog=$!
   # `status` is read-only in zsh, and under `set -e` a failing `wait` would exit before the watchdog is stopped.
   code=0; wait $pid || code=$?; kill $watchdog 2>/dev/null || true; exit $code

@@ -26,7 +26,10 @@ let package = Package(
         .executableTarget(name: "FolmiCLI", dependencies: ["FolmiCore"]),
         // Tests drive AppKit views and fixtures from synchronous XCTest methods; they stay in Swift 5 mode.
         .testTarget(name: "FolmiCoreTests", dependencies: ["FolmiCore"], swiftSettings: [.swiftLanguageMode(.v5)]),
-        .testTarget(name: "FolmiTests", dependencies: ["Folmi", "FolmiCore", "FolmiPTY"], swiftSettings: [.swiftLanguageMode(.v5)])
+        // Keeps the windows App tests open off the user's screen; linked only into the test bundle.
+        .target(name: "FolmiTestWindows", path: "Tests/FolmiTestWindows", linkerSettings: [.linkedFramework("AppKit")]),
+        .testTarget(name: "FolmiTests", dependencies: ["Folmi", "FolmiCore", "FolmiPTY", "FolmiTestWindows"],
+                    swiftSettings: [.swiftLanguageMode(.v5)])
     ],
     // The app, Core and the hook build in Swift 6 mode: a possible data race is a compile error, not a warning.
     swiftLanguageModes: [.v6]

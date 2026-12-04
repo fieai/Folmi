@@ -19,6 +19,8 @@ swift build                          # debug 构建
 ./scripts/check.sh                   # 提交前的完整检查：编译、测试、性能门槛、打包
 ```
 
+- 编译和测试都经过 `scripts/swift-limited.sh`：和 token-frog 共用一把锁（`/tmp/swift-heavy-$UID.lock`），同一时刻只跑一个，后到的排队；进程以 utility 优先级运行，编译最多 4 个任务（`FOLMI_SWIFT_JOBS`）。测试默认 4 个进程并行（`FOLMI_TEST_WORKERS`，设成 1 就一个个跑），所以测试之间不能依赖执行顺序。
+- 测试打开的窗口（包括 App 代码自己弹出的面板、弹出框）都是透明的，放在屏幕外，也没有开关动画，由 `Tests/FolmiTestWindows` 统一处理，测试里不用另外处理。
 - **看测试结果要看全**：`test.sh` 的退出码不为 0 就是有失败。失败行的格式是 `<文件>.swift:<行>: error:`，必须在完整输出里 grep 这一行，不要只看最后几行的汇总，失败会被截掉。输出里大量的 `CoreData: error` 是系统噪音，和测试无关。
 - App 的测试会真的打开窗口、读回屏幕上的内容，CI 只跑 `FolmiCoreTests`，所以 App 层的改动要在本机跑 `./scripts/test.sh`。
 - 测试用 `DemoRepository.create()` 建一次性的演示仓库（`remoteUpdates: true` 会带一个本地远端和一个同事的提交），配置写在临时目录，不碰真实设置。

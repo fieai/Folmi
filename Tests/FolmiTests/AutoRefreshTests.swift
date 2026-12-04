@@ -24,6 +24,16 @@ final class AutoRefreshTests: XCTestCase {
         XCTAssertFalse(RepositoryWatcher.isRelevant("/repo/.git/logs/HEAD"))
         XCTAssertFalse(RepositoryWatcher.isRelevant("/repo/web/node_modules/pkg/index.js"))
         XCTAssertFalse(RepositoryWatcher.isRelevant("/repo/.build/debug/app.o"))
+        XCTAssertFalse(RepositoryWatcher.isRelevant("/repo/Core/.build-O/release/app.o"))
+        XCTAssertTrue(RepositoryWatcher.isRelevant("/repo/Sources/builder.swift"))
+    }
+
+    func testWatcherBacksOffWhileFilesKeepChanging() {
+        XCTAssertEqual(RepositoryWatcher.nextDelay(after: 0, sinceLastDelivery: 60), 0)
+        XCTAssertEqual(RepositoryWatcher.nextDelay(after: 0, sinceLastDelivery: 0.4), 0.5)
+        XCTAssertEqual(RepositoryWatcher.nextDelay(after: 0.5, sinceLastDelivery: 0.6), 1)
+        XCTAssertEqual(RepositoryWatcher.nextDelay(after: 2, sinceLastDelivery: 0.1), 3)
+        XCTAssertEqual(RepositoryWatcher.nextDelay(after: 3, sinceLastDelivery: 5), 0)
     }
 
     @MainActor

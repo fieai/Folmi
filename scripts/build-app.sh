@@ -25,10 +25,11 @@ if [[ ! -s "$app_icon" ]]; then
   print -u2 "缺少 App 图标：$app_icon"
   exit 1
 fi
-swift build -c release --arch arm64 --product Folmi
-swift build -c release --arch arm64 --product folmi-hook
-swift build -c release --arch arm64 --product folmi-pty
-swift build -c release --arch arm64 --product folmi-cli
+# Queued behind other Swift builds and tests (this repo's and token-frog's) and kept at utility QoS with at most
+# FOLMI_SWIFT_JOBS compiler jobs, so the Mac stays usable while it builds.
+for product in Folmi folmi-hook folmi-pty folmi-cli; do
+  ./scripts/swift-limited.sh swift build -c release --arch arm64 --product "$product" --jobs "${FOLMI_SWIFT_JOBS:-4}"
+done
 binary_dir="$(swift build -c release --arch arm64 --show-bin-path)"
 bundle_name="Folmi"
 bundle_id="local.folmi.app"

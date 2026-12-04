@@ -94,7 +94,7 @@ for path, content in files.items():
         (root / path).write_text(content)
 PY
 
-swift build -c release --product Folmi >/dev/null
+./scripts/swift-limited.sh swift build -c release --product Folmi --jobs "${FOLMI_SWIFT_JOBS:-4}" >/dev/null
 binary_dir="$(swift build -c release --show-bin-path)"
 # Give WindowServer and WebKit a distinct app identity instead of sharing an unbundled process name with Folmi.
 app="$work/FolmiPerf.app"

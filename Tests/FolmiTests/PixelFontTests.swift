@@ -35,6 +35,8 @@ final class PixelFontTests: XCTestCase {
     /// must still be in it; when this fails, a new interface word needs the script run again.
     @MainActor
     func testSubsetCoversEveryCharacterInSources() throws {
+        // Registers the font; a parallel run may give this test a process where no other test did.
+        XCTAssertTrue(PixelFont.isAvailable)
         let font = try XCTUnwrap(NSFont(name: PixelFont.postScriptName, size: 12))
         let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Sources")
