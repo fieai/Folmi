@@ -119,9 +119,15 @@ final class ReviewCommentTests: XCTestCase {
         window.contentView = host
         defer { window.close() }
         host.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         func findCanvas(_ view: NSView) -> DiffRowsCanvas? {
             (view as? DiffRowsCanvas) ?? view.subviews.lazy.compactMap(findCanvas).first
+        }
+        // The jump scrolls from the view's task, and the offset lands on the next layout pass. A window that is never
+        // shown gets no display cycles, so lay out by hand until it lands rather than waiting a fixed time.
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline, (findCanvas(host)?.enclosingScrollView?.contentView.bounds.minY ?? 0) <= 1_000 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            host.layoutSubtreeIfNeeded()
         }
         let scroll = try XCTUnwrap(findCanvas(host)?.enclosingScrollView)
         XCTAssertGreaterThan(scroll.contentView.bounds.minY, 1_000, "the comment opens at the second hunk")
