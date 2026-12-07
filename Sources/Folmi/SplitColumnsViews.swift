@@ -266,8 +266,12 @@ private struct TerminalColumnView: View {
                 if let shown {
                     TerminalPane(session: shown).id(shown.id).opacity(showsAgent ? 0 : 1).allowsHitTesting(!showsAgent)
                 }
-                if showsAgent { AgentPane(model: model).background(Color.theme(model.theme, \.card)) }
+                if showsAgent {
+                    AgentPane(model: model).background(Color.theme(model.theme, \.card))
+                        .transition(.tabContent(fromTrailing: true))
+                }
             }
+            .motion(Motion.state, value: showsAgent)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .modifier(ActiveColumnMark(active: active))

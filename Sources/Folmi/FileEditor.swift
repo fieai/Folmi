@@ -263,7 +263,8 @@ struct EditorTabStrip: View {
             }
             .onChange(of: selectedID) { _, id in
                 guard let id else { return }
-                proxy.scrollTo(id)
+                // A tab chosen off the strip's edge scrolls into view rather than the strip jumping.
+                withMotion(Motion.scroll) { proxy.scrollTo(id) }
             }
         }
         .confirmationDialog("这个文件还有未保存的改动", isPresented: $showsClosePrompt, titleVisibility: .visible) {
@@ -330,6 +331,7 @@ private struct EditorTabButton: View, Equatable {
             && a.canSplit == b.canSplit && a.canMoveLeft == b.canMoveLeft && a.canMoveRight == b.canMoveRight
     }
     @State private var hovering = false
+    @State private var closeHovering = false
     @Environment(\.folmiTheme) private var theme
 
     var body: some View {
@@ -352,10 +354,13 @@ private struct EditorTabButton: View, Equatable {
             .accessibilityAddTraits(selected ? .isSelected : [])
             .accessibilityValue(isDirty ? "未保存" : "")
             Button(action: onClose) {
+                // The tab shows its × on hover; the × lights its own disc only under the pointer.
                 Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).frame(width: 16, height: 16)
-                    .themedBackground(ThemeColor(token: .hover, opacity: hovering ? 1 : 0), .control)
+                    .themedBackground(ThemeColor(token: .hover, opacity: closeHovering ? 1 : 0), .control)
+                    .dissolve(value: closeHovering, animation: Motion.hover)
             }
             .buttonStyle(.pressable)
+            .onHover { closeHovering = $0 }
             .opacity(selected || hovering ? 1 : 0)
             .accessibilityHidden(!(selected || hovering))
             .help("关闭 \(path)")

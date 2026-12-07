@@ -388,7 +388,7 @@ struct GlassPillButtonStyle: ButtonStyle {
                     Capsule().strokeBorder(LinearGradient(colors: [Color.white.opacity(dark ? 0.14 : 0.95), Color.black.opacity(dark ? 0.3 : 0.08)],
                                                           startPoint: .top, endPoint: .bottom), lineWidth: 1)
                 }
-                .scaleEffect(pressed && enabled && !reduceMotion ? 0.97 : 1)
+                .scaleEffect(pressed && enabled && !reduceMotion ? Metrics.pressScale : 1)
                 .dissolve(value: pressed, animation: Motion.press)
                 .dissolve(value: hovered, animation: Motion.hover)
                 .contentShape(Capsule())
@@ -571,15 +571,31 @@ struct TabBackground: View {
 }
 
 /// Card header tabs that belong together (改动 / 文件, terminal tabs): under 石墨 they share a segmented track.
+/// The chosen tab's highlight is one shape that slides from tab to tab within the group, so a switch shows where
+/// the choice went instead of one highlight blinking out and another blinking in.
 struct PaneTabGroup<Content: View>: View {
     @ViewBuilder let content: Content
+    @Namespace private var highlight
     @Environment(\.folmiTheme) private var theme
     var body: some View {
-        if theme.style.tabs == .segmented {
-            HStack(spacing: 1) { content }.modifier(SegmentTrack())
-        } else {
-            content
+        Group {
+            if theme.style.tabs == .segmented {
+                HStack(spacing: 1) { content }.modifier(SegmentTrack())
+            } else {
+                content
+            }
         }
+        .environment(\.paneTabHighlight, highlight)
+    }
+}
+
+private struct PaneTabHighlightKey: EnvironmentKey { static let defaultValue: Namespace.ID? = nil }
+
+extension EnvironmentValues {
+    /// Where a card header tab's highlight slides; nil for a tab outside a `PaneTabGroup`, whose highlight fades.
+    var paneTabHighlight: Namespace.ID? {
+        get { self[PaneTabHighlightKey.self] }
+        set { self[PaneTabHighlightKey.self] = newValue }
     }
 }
 

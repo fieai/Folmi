@@ -65,7 +65,8 @@ struct ContentModeSwitcher: View {
         HStack(spacing: 1) {
             ForEach(Self.modes, id: \.0) { mode, symbol, help in
                 let selected = model.content == mode
-                Button { model.showContent(mode) } label: {
+                // The page dissolves only for a switch made here: one restored at launch or made by the app lands at once.
+                Button { withMotion(Motion.state) { model.showContent(mode) } } label: {
                     HStack(spacing: 4) {
                         Image(systemName: symbol).font(.system(size: Metrics.iconSize, weight: .medium))
                         if titled.contains(mode) {
@@ -139,20 +140,21 @@ struct EditorCardPage: View {
     let tracker: PaneFocusTracker
     var body: some View {
         let _ = PerfLog.body("EditorCardPage")
-        // The title switcher carries the selection. Replacing the canvas immediately leaves one interactive page.
+        // The title switcher's thumb carries the selection; the page under it dissolves. The page being left is gone
+        // within a tenth of a second, and the pages stack rather than push each other down mid-switch.
         let editorPage = model.content == .editor || model.content == .diff
-        Group {
+        ZStack {
             if editorPage, let editor = model.editorWorkspace {
-                EditorOrDiffPage(model: model, workspace: editor, tracker: tracker).id(editor.root.path)
+                EditorOrDiffPage(model: model, workspace: editor, tracker: tracker).id(editor.root.path).transition(.page)
             } else if model.content == .allChanges {
-                AllChangesView(model: model).id(model.repositoryURL?.path)
+                AllChangesView(model: model).id(model.repositoryURL?.path).transition(.page)
             } else if model.content == .history {
-                HistoryView(model: model).id(model.repositoryURL?.path)
+                HistoryView(model: model).id(model.repositoryURL?.path).transition(.page)
             } else if model.content == .tasks {
-                TasksPage(model: model).id(model.repositoryURL?.path)
+                TasksPage(model: model).id(model.repositoryURL?.path).transition(.page)
             } else if model.content == .calls {
-                CallMapPage(model: model)
-            } else { DiffPane(model: model) }
+                CallMapPage(model: model).transition(.page)
+            } else { DiffPane(model: model).transition(.page) }
         }
     }
 }
@@ -355,8 +357,12 @@ struct TerminalCard: View {
                     ZStack {
                         TerminalPane(session: terminal).id(terminal.id).opacity(model.aiTabSelected ? 0 : 1)
                             .allowsHitTesting(!model.aiTabSelected)
-                        if model.aiTabSelected { AgentPane(model: model).background(Color.theme(model.theme, \.card)) }
+                        if model.aiTabSelected {
+                            AgentPane(model: model).background(Color.theme(model.theme, \.card))
+                                .transition(.tabContent(fromTrailing: true))
+                        }
                     }
+                    .motion(Motion.state, value: model.aiTabSelected)
                     // The width check runs here too, so the split button knows whether a second column fits.
                     .background { GeometryReader { geometry in Color.clear.onAppear { noteRoom(geometry.size.width) }
                         .onChange(of: geometry.size.width) { _, width in noteRoom(width) } } }

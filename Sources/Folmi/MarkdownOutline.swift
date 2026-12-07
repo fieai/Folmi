@@ -368,6 +368,8 @@ private struct OutlineRow: View {
         .contentShape(Rectangle())
         .onTapGesture(perform: reveal)
         .onHover { hovering = $0 }
+        .dissolve(value: hovering, animation: Motion.hover)
+        .dissolve(value: current, animation: Motion.state)
         .help(heading.title)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(current ? [.isButton, .isSelected] : .isButton)

@@ -747,7 +747,7 @@ private struct HunkSignalRing: ViewModifier {
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
-                .animation(Motion.resolved(.easeOut(duration: 0.18), reduceMotion: reduceMotion), value: lit)
+                .dissolve(value: lit, animation: Motion.state)
                 .onHover { hovered = $0 }
                 .opacity(leaving ? 0 : 1)
                 .scaleEffect(leaving ? 0.98 : 1, anchor: .top)

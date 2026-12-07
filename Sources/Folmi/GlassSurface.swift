@@ -211,7 +211,7 @@ private struct FocusLine: View {
         }
         .onAppear {
             guard sweep else { return }
-            withAnimation(Motion.resolved(.easeOut(duration: 0.22), reduceMotion: Motion.systemReducesMotion)) { drawn = true }
+            withMotion(Motion.reveal) { drawn = true }
         }
     }
 }

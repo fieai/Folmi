@@ -258,10 +258,10 @@ struct PaneTab: View {
                             .onChange(of: count) { old, new in
                                 // A short bounce when the count moves, as one change is taken in.
                                 guard old != new, !reduceMotion else { return }
-                                withMotion(.spring(duration: 0.2, bounce: 0.4)) { bump = true }
+                                withMotion(Motion.pulse) { bump = true }
                                 Task { @MainActor in
-                                    try? await Task.sleep(for: .milliseconds(200))
-                                    withMotion(.spring(duration: 0.2)) { bump = false }
+                                    try? await Task.sleep(for: .milliseconds(160))
+                                    withMotion(Motion.state) { bump = false }
                                 }
                             }
                     } else {
@@ -275,9 +275,18 @@ struct PaneTab: View {
             // Underlined tabs stand the header's full height so the line sits on its bottom edge.
             .frame(maxHeight: underlined ? .infinity : nil)
             .background {
-                TabBackground(selected: selected, hovering: hovering)
-                    .dissolve(value: hovering, animation: Motion.hover)
-                    .dissolve(value: selected, animation: Motion.state)
+                ZStack {
+                    TabBackground(selected: false, hovering: hovering && !selected)
+                        .dissolve(value: hovering, animation: Motion.hover)
+                    if selected {
+                        if let highlight, !reduceMotion {
+                            TabBackground(selected: true).matchedGeometryEffect(id: "paneTabHighlight", in: highlight)
+                        } else {
+                            TabBackground(selected: true).transition(.opacity)
+                        }
+                    }
+                }
+                .dissolve(value: selected, animation: Motion.state)
             }
             .overlay(alignment: .topTrailing) {
                 Circle().fill(signal.map { AnyShapeStyle($0.color) } ?? AnyShapeStyle(ThemeColor(token: .accent))).frame(width: 5, height: 5)
@@ -298,6 +307,7 @@ struct PaneTab: View {
     @Environment(\.folmiTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.paneTabHighlight) private var highlight
     private var underlined: Bool { theme.style.tabs == .underline }
     private var signal: ThemeRGB? { theme.definition.colors(dark: colorScheme == .dark).signal }
 }

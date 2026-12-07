@@ -406,18 +406,24 @@ struct ProjectFileTreeView: View {
                                        onPress: {
                                            focused = true
                                            selection = node.path
-                                           if node.isDirectory { toggle(node.path) } else { onOpen(node.path) }
+                                           if node.isDirectory { toggle(node) } else { onOpen(node.path) }
                                        },
                                        onHover: { inside in
                                            if inside { hovered = node.isDirectory ? nil : node.path } else if hovered == node.path { hovered = nil }
                                        })
                         .equatable()
                         .contextMenu { menu(node, changed: changed) }
+                        .transition(.disclosureRow)
                     } else {
-                        Text(row.notice ?? "空文件夹")
+                        HStack(spacing: 5) {
+                            // An ignored folder being read says so with the same small spinner as other waits.
+                            if row.loadPath != nil { WaitingIndicator().controlSize(.mini) }
+                            Text(row.notice ?? "空文件夹")
+                        }
                             .themedFont(.system(size: 11), points: 11).foregroundStyle(.secondary)
                             .padding(.leading, CGFloat(row.depth * 14 + 27)).padding(.vertical, 5)
                             .onAppear { if let path = row.loadPath { onLoadFolder?(path) } }
+                            .transition(.disclosureRow)
                     }
                 }
             }.padding(.horizontal, 6).padding(.vertical, 5)
@@ -493,7 +499,30 @@ struct ProjectFileTreeView: View {
         isSearching ? !expansion.searchCollapsedPaths.contains(path) : expansion.expandedPaths.contains(path)
     }
 
-    private func toggle(_ path: String) {
+    /// Opens or closes a folder. A folder of a reasonable size opens under its row (the chevron turns, its rows fade
+    /// in, the rows below slide down); a huge one opens at once.
+    private func toggle(_ node: ProjectFileNode) {
+        let path = node.path
+        if revealedRows(under: node) <= Motion.disclosureRowLimit {
+            withMotion(Motion.reveal) { flip(path) }
+        } else {
+            flip(path)
+        }
+    }
+
+    /// How many rows opening or closing the folder adds or takes away, counted only up to the animation limit.
+    private func revealedRows(under node: ProjectFileNode) -> Int {
+        guard let children = node.children, !node.isDeferred, !children.isEmpty else { return 1 }
+        var count = 0
+        for child in children {
+            count += 1
+            if child.isDirectory && isExpanded(child.path) { count += revealedRows(under: child) }
+            if count > Motion.disclosureRowLimit { break }
+        }
+        return count
+    }
+
+    private func flip(_ path: String) {
         if isSearching {
             if !expansion.searchCollapsedPaths.insert(path).inserted { expansion.searchCollapsedPaths.remove(path) }
         } else if !expansion.expandedPaths.insert(path).inserted { expansion.expandedPaths.remove(path) }
@@ -542,8 +571,7 @@ private struct ProjectTreeRow: View, Equatable {
     var body: some View {
         Button(action: onPress) {
             HStack(spacing: 5) {
-                Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary).frame(width: 10)
+                DisclosureChevron(expanded: expanded).foregroundStyle(.secondary).frame(width: 10)
                     .opacity(node.isDirectory ? 1 : 0)
                 Group {
                     Image(systemName: icon).foregroundStyle(node.isDirectory ? ThemeColor(token: .accent) : ThemeColor(token: .secondaryText))

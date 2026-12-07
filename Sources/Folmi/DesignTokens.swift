@@ -4,6 +4,14 @@ import SwiftUI
 // whole app moves and lines up the same way, and a change here retunes every place at once.
 
 /// Shared timing for feedback, content changes and deliberate changes to the layout.
+///
+/// Which token a change takes, by what changed rather than by which control it is:
+/// - `hover` / `press`: the pointer's own feedback, the fastest, since it repeats all the time.
+/// - `state`: a value or selection flips in place (a tab, a toggle, a count, an icon); a tab's highlight slides with it.
+/// - `reveal`: rows or a panel open and close under something the person clicked (folders, file sections).
+/// - `layout`: whole cards and columns arrive, leave or change size.
+/// - `pulse`: a badge acknowledging that its count moved; the only token that bounces.
+/// The others are critically damped (`smooth`, no bounce), so a change that is interrupted turns around from where it is.
 enum Motion {
     static let hoverDuration = 0.12
     static let hover = Animation.easeOut(duration: hoverDuration)
@@ -11,6 +19,12 @@ enum Motion {
     static let state = Animation.smooth(duration: 0.16)
     static let reveal = Animation.smooth(duration: 0.20)
     static let layout = Animation.smooth(duration: 0.24)
+    /// The one change allowed a little overshoot: a count that just took something in. Never on a control the person
+    /// is driving, so it never fights the next click.
+    static let pulse = Animation.spring(duration: 0.24, bounce: 0.28)
+    /// The most rows a disclosure animates. Past this a folder opens at once: hundreds of rows moving cost frames
+    /// and explain nothing more than a few do.
+    static let disclosureRowLimit = 80
     /// The short dissolve used for feedback that can also play under Reduce Motion.
     static let fade = Animation.easeOut(duration: 0.10)
     /// Keeping a list's selection in view while arrowing through it.
@@ -59,7 +73,30 @@ private struct MotionContent<Value: Equatable>: ViewModifier {
     }
 }
 
+/// Animates changes to a value that has already been shown in the same scope: the first value (a list filling in at
+/// launch, or after switching projects) lands at once, so starting up never waits on motion nobody asked for.
+private struct MotionAfterFirst<Value: Equatable, Scope: Equatable>: ViewModifier {
+    let animation: Animation
+    let value: Value?
+    let scope: Scope
+    /// The value last built, in a box: remembering it must not cost the list another update.
+    @State private var shown = Shown()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private final class Shown { var value: Value?; var scope: Scope? }
+
+    func body(content: Content) -> some View {
+        let animates = !reduceMotion && value != nil && shown.value != nil && shown.scope == scope
+        if shown.value != value || shown.scope != scope { shown.value = value; shown.scope = scope }
+        return content.animation(animates ? animation : nil, value: value)
+    }
+}
+
 extension View {
+    func motionAfterFirst<Value: Equatable, Scope: Equatable>(_ animation: Animation, value: Value?, scope: Scope) -> some View {
+        modifier(MotionAfterFirst(animation: animation, value: value, scope: scope))
+    }
+
     func motion<Value: Equatable>(_ animation: Animation, value: Value) -> some View {
         modifier(MotionAnimation(animation: animation, value: value, fadesUnderReduceMotion: false))
     }
@@ -71,6 +108,39 @@ extension View {
 
     func motionContent<Value: Equatable>(_ value: Value, transition: ContentTransition = .opacity) -> some View {
         modifier(MotionContent(value: value, transition: transition))
+    }
+}
+
+/// The disclosure triangle of a folder, a file section or a call tree. One chevron turns a quarter, so opening and
+/// closing read as the same motion played forwards and back, in step with the rows it reveals.
+struct DisclosureChevron: View {
+    let expanded: Bool
+    var size: CGFloat = 9
+    var body: some View {
+        Image(systemName: "chevron.right").font(.system(size: size, weight: .semibold))
+            .rotationEffect(.degrees(expanded ? 90 : 0))
+            .motion(Motion.reveal, value: expanded)
+    }
+}
+
+extension AnyTransition {
+    /// A row that a disclosure reveals or hides: it fades where it stands while the rows below slide. Leaving is
+    /// quicker than arriving, so a closing folder's rows are gone before the rows below slide over them.
+    static var disclosureRow: AnyTransition {
+        .asymmetric(insertion: .opacity, removal: .opacity.animation(Motion.fade))
+    }
+
+    /// A whole page replacing another in the same card: a plain dissolve, the page left behind going first. Large
+    /// pages do not drift; moving a full card of text reads as scrolling.
+    static var page: AnyTransition {
+        .asymmetric(insertion: .opacity, removal: .opacity.animation(Motion.fade))
+    }
+
+    /// The content behind a tab arriving: a short dissolve with a few points of drift from the side the chosen tab
+    /// sits on, so it reads as the tab's own page rather than a reload. The page it replaces only fades.
+    static func tabContent(fromTrailing: Bool) -> AnyTransition {
+        .asymmetric(insertion: .opacity.combined(with: .offset(x: fromTrailing ? 8 : -8)),
+                    removal: .opacity.animation(Motion.fade))
     }
 }
 

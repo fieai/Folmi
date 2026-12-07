@@ -760,7 +760,7 @@ struct AllChangesView: View {
         let isCollapsed = collapsed.contains(key)
         let isCurrent = current?.fileKey == key
         return HStack(spacing: 8) {
-            Image(systemName: isCollapsed ? "chevron.right" : "chevron.down").font(.system(size: 10, weight: .semibold)).frame(width: 12)
+            DisclosureChevron(expanded: !isCollapsed, size: 10).frame(width: 12)
             Text(diff.area == .staged ? "已暂存" : (diff.file.isUntracked ? "新文件" : "未暂存"))
                 .themedFont(.caption2.weight(.medium), points: 10)
                 .padding(.horizontal, 6).padding(.vertical, 2)

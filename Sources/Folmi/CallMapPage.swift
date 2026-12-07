@@ -763,10 +763,11 @@ private struct CallTreeRow: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 5) {
                 Button {
-                    if expanded { model.callMap.expanded.remove(key) } else { model.callMap.expanded.insert(key) }
+                    withMotion(Motion.reveal) {
+                        if expanded { model.callMap.expanded.remove(key) } else { model.callMap.expanded.insert(key) }
+                    }
                 } label: {
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
-                        .frame(width: 12).opacity(expandable ? 1 : 0)
+                    DisclosureChevron(expanded: expanded).frame(width: 12).opacity(expandable ? 1 : 0)
                 }
                 .buttonStyle(.plain).disabled(!expandable)
                 Image(systemName: CallSymbolIcon.name(link.symbol?.kind)).foregroundStyle(.secondary).frame(width: 16)
@@ -789,16 +790,19 @@ private struct CallTreeRow: View {
             }
             .padding(.leading, 10 + CGFloat(depth) * 16).padding(.trailing, 10).padding(.vertical, 3)
             .background(hovering ? ThemeColor(token: .hover) : ThemeColor(token: .hover, opacity: 0))
+            .dissolve(value: hovering, animation: Motion.hover)
             .onHover { hovering = $0 }
             if expanded, let symbol = link.symbol {
                 let children = direction == .up ? graph.callers(of: symbol) : graph.callees(of: symbol)
                 if children.isEmpty {
                     Text(direction == .up ? "没找到调用它的地方" : "没有再调用别的")
                         .themedFont(.caption, points: 10).foregroundStyle(.tertiary).padding(.leading, 44 + CGFloat(depth) * 16).padding(.vertical, 2)
+                        .transition(.disclosureRow)
                 }
                 ForEach(children) { child in
                     CallTreeRow(model: model, graph: graph, link: child, direction: direction, depth: depth + 1,
                                 ancestors: ancestors.union([symbol.id]), key: key + ">" + child.id)
+                        .transition(.disclosureRow)
                 }
             }
         }

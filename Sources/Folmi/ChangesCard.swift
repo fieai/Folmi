@@ -15,9 +15,10 @@ struct SideCard: View {
         let tab = model.paneLayout.sideTab
         folmiCard(.changes, model: model, tracker: tracker) {
             PaneTabGroup {
-                PaneTab(title: SideTab.files.title, selected: tab == .files) { model.showSideTab(.files) }
+                // A click switches with motion; a switch the app makes (a shortcut, a restore) lands at once.
+                PaneTab(title: SideTab.files.title, selected: tab == .files) { withMotion(Motion.state) { model.showSideTab(.files) } }
                 PaneTab(title: SideTab.changes.title, count: model.snapshot?.files.count, dot: model.openingBanner != nil && tab != .changes,
-                        selected: tab == .changes) { model.showSideTab(.changes) }
+                        selected: tab == .changes) { withMotion(Motion.state) { model.showSideTab(.changes) } }
             }
         } accessory: {
             if model.isDemo {
@@ -26,11 +27,14 @@ struct SideCard: View {
                     .themedCapsule(ThemeColor(token: .accent, opacity: 0.12))
             }
         } content: {
-            Group {
+            // The pages stack while one replaces the other, so neither pushes the other down mid-switch.
+            ZStack {
                 if tab == .files {
                     TreePane(model: model, query: $treeQuery, expansion: treeExpansion)
+                        .transition(.tabContent(fromTrailing: false))
                 } else {
                     ChangesPane(model: model, groupByFolder: $groupChangesByFolder)
+                        .transition(.tabContent(fromTrailing: true))
                 }
             }
             .onChange(of: model.repositoryURL?.path) { _, _ in treeExpansion.reset(); treeQuery = "" }
@@ -216,7 +220,12 @@ struct ChangesPane: View {
                 TextField("搜索改动…", text: $model.fileSearch).themedTextField()
                 PaneIconButton(symbol: groupByFolder ? "list.bullet" : "folder",
                                help: forcedGrouping ? ChangeListRow.forcedGroupingHelp : (groupByFolder ? "切换为平铺展示" : "切换为按文件夹展示")) {
-                    groupByFolder.toggle()
+                    // A short list regroups in place, rows sliding to their folders; a long one switches at once.
+                    if staged.count + working.count <= Motion.disclosureRowLimit {
+                        withMotion(Motion.reveal) { groupByFolder.toggle() }
+                    } else {
+                        groupByFolder.toggle()
+                    }
                 }
                 .disabled(forcedGrouping)
                 .accessibilityIdentifier("changes.layout")
@@ -322,6 +331,10 @@ struct ChangesPane: View {
                     if let root = model.snapshot?.root { PerfLog.largeProjectListReady(root: root) }
                 }
                 .task(id: model.theme.style.instrument ? model.snapshot?.fingerprint : nil) { await model.loadLineCounts() }
+                // A file taken in leaves 工作区 and arrives in 暂存区 (and an agent's new file fades in) instead of the
+                // list being redrawn under the pointer. Long lists change at once.
+                .motionAfterFirst(Motion.reveal, value: staged.count + working.count <= Motion.disclosureRowLimit && !forcedGrouping
+                                  ? model.snapshot?.fingerprint : nil, scope: model.snapshot?.root)
                 .transaction { transaction in
                     // Large repositories can apply thousands of row identities in one update.
                     if forcedGrouping { transaction.animation = nil; transaction.disablesAnimations = true }
@@ -410,6 +423,7 @@ struct ChangesPane: View {
         let groupPrefix = group.rawValue + ":"
         let toggleFolder: (String, Bool) -> Void = { path, isExpanded in
             if large {
+                // Thousands of files: the folder changes at once.
                 if isExpanded {
                     expandedLarge.wrappedValue[group, default: []] = expandedLarge.wrappedValue[group, default: []].filter {
                         $0 != path && !$0.hasPrefix(path + "/")
@@ -417,10 +431,18 @@ struct ChangesPane: View {
                 } else {
                     expandedLarge.wrappedValue[group, default: []].insert(path)
                 }
-            } else if isExpanded {
-                collapsed.wrappedValue[group, default: []].insert(path)
             } else {
-                collapsed.wrappedValue[group, default: []].remove(path)
+                // A folder of a few files opens under its row, as the file tree does; a big one opens at once.
+                let prefix = path + "/"
+                let toggle = {
+                    if isExpanded { collapsed.wrappedValue[group, default: []].insert(path) }
+                    else { collapsed.wrappedValue[group, default: []].remove(path) }
+                }
+                if files.lazy.filter({ $0.path.hasPrefix(prefix) }).count <= Motion.disclosureRowLimit {
+                    withMotion(Motion.reveal, toggle)
+                } else {
+                    toggle()
+                }
             }
         }
         return ForEach(rows) { item in
@@ -460,13 +482,13 @@ struct ChangesPane: View {
         let name = (path as NSString).lastPathComponent
         return Button(action: action) {
             HStack(spacing: 5) {
-                Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary).frame(width: 10)
+                DisclosureChevron(expanded: expanded).foregroundStyle(.secondary).frame(width: 10)
                 Image(systemName: expanded ? "folder.fill" : "folder")
                     .foregroundStyle(ThemeColor(token: .accent)).frame(width: 15)
+                    .motionContent(expanded)
                 Text(name).lineLimit(1).truncationMode(.middle)
                 if !expanded, let count {
-                    Text(count.formatted()).foregroundStyle(.secondary).monospacedDigit()
+                    Text(count.formatted()).foregroundStyle(.secondary).monospacedDigit().transition(.opacity)
                 }
             }
             .padding(.leading, CGFloat(depth) * 16)
@@ -724,7 +746,10 @@ struct CommitSection: View {
             HStack {
                 Text("已暂存 \(model.stagedCount) 个文件").themedFont(.callout.weight(.medium), points: 12)
                 Spacer()
-                Button(model.showCommitComposer ? "收起说明" : "准备提交") { model.showCommitComposer.toggle() }
+                // The message box opens under the button and the list above makes room, rather than jumping up.
+                Button { withMotion(Motion.reveal) { model.showCommitComposer.toggle() } } label: {
+                    Text(model.showCommitComposer ? "收起说明" : "准备提交").motionContent(model.showCommitComposer)
+                }
                     .controlSize(.small).disabled(model.busy)
                     .accessibilityIdentifier("toggle-commit-composer")
             }

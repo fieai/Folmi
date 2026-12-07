@@ -108,6 +108,8 @@ struct MarkdownBarButton: View {
                 .foregroundStyle(on ? ThemeColor(token: .accent) : ThemeColor(token: .foreground))
                 .themedBackground(on ? ThemeColor(token: .accent, opacity: 0.16) : ThemeColor(token: .hover, opacity: hovering ? 1 : 0), .control)
                 .contentShape(Rectangle())
+                .dissolve(value: hovering, animation: Motion.hover)
+                .dissolve(value: on, animation: Motion.state)
         }
         .buttonStyle(.pressable)
         .disabled(!enabled)
