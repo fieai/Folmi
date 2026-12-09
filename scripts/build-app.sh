@@ -14,7 +14,7 @@ for argument in "$@"; do
     --help|-h)
       print '用法：./scripts/build-app.sh [--preview|--navigation-preview|--editor-preview] [--relaunch]'
       print '构建 Apple Silicon / macOS 14+ 本地测试 App（有 Apple Development 证书时用它签名，否则 ad-hoc）。'
-      print -- '--relaunch  打包完退出正在运行的这个 App（有没保存的内容会先问你），再打开新版。'
+      print -- '--relaunch  打包完退出正在运行的这个 App（有没保存的内容会先问你），装进「应用程序」再打开新版；预览版从 dist 打开。'
       exit 0 ;;
     *) print -u2 "未知参数：$argument"; exit 1 ;;
   esac
@@ -231,6 +231,22 @@ if (( relaunch )); then
       exit 1
     fi
   fi
-  /usr/bin/open "$app_destination"
+  launch_target="$app_destination"
+  # The main app lives in /Applications, so Spotlight, the Dock and 「打开方式」 find one stable copy. Preview
+  # builds stay in dist. A copy already there is kept in dist/legacy, like a replaced build.
+  if [[ "$bundle_name" == Folmi ]]; then
+    installed_app="/Applications/$bundle_name.app"
+    if [[ -e "$installed_app" ]]; then
+      mkdir -p "$app_root/dist/legacy"
+      archived_app="$app_root/dist/legacy/$bundle_name-installed-$(date -u +%Y%m%dT%H%M%SZ).app"
+      while [[ -e "$archived_app" ]]; do archived_app="${archived_app%.app}-$RANDOM.app"; done
+      mv "$installed_app" "$archived_app"
+    fi
+    /usr/bin/ditto "$app_destination" "$installed_app"
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$installed_app" || true
+    launch_target="$installed_app"
+    print "已装进：$installed_app"
+  fi
+  /usr/bin/open "$launch_target"
   print "已打开新版 $bundle_title"
 fi
