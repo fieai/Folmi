@@ -638,15 +638,17 @@ struct WaitingLabel: View {
     let title: String
     let waiting: Bool
     var body: some View {
+        // The spinner takes room only while waiting: an empty slot kept beside an idle title pushes it off center.
         HStack(spacing: 5) {
-            ZStack {
-                if waiting { WaitingIndicator().controlSize(.mini).transition(.opacity) }
+            if waiting {
+                WaitingIndicator().controlSize(.mini)
+                    .frame(width: 12, height: 12)
+                    .transition(.opacity)
+                    .accessibilityHidden(true)
             }
-            .frame(width: 12, height: 12)
-            .dissolve(value: waiting)
-            .accessibilityHidden(true)
             Text(title).motionContent(title)
         }
+        .dissolve(value: waiting)
     }
 }
 
