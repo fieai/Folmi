@@ -16,6 +16,8 @@ struct HistoryView: View {
     @State private var filterResult: (request: FilterRequest, commits: [CommitNode])?
     @State private var continuous = false
     @State private var diffSearchRequest = 0
+    /// The commit list's width, in steps of 10 points so that resizing does not redraw it on every point.
+    @State private var listWidth: CGFloat = 0
 
     private struct FilterRequest: Equatable {
         let query: String
@@ -118,7 +120,8 @@ struct HistoryView: View {
         let querying = model.historySearch != nil || !historyQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let filtering = querying || model.historyPath != nil
         let lanes = min(HistoryGraphMetrics.maximumLanes, model.historyLaneCount)
-        let graphWidth = filtering ? 0 : HistoryGraphMetrics.width(lanes: lanes)
+        let rowLayout = HistoryRowLayout(width: listWidth, lanes: filtering ? 0 : lanes)
+        let graphWidth = filtering ? 0 : HistoryGraphMetrics.width(lanes: rowLayout.lanes)
         let rowsByID = filtering ? [:] : model.historyRowsByID
         let overview = model.branchOverview
         return VStack(spacing: 0) {
@@ -198,7 +201,7 @@ struct HistoryView: View {
                         LazyVStack(spacing: 0) {
                             ForEach(filtered) { commit in
                                 HistoryRow(commit: commit, row: filtering ? nil : rowsByID[commit.id],
-                                           graphWidth: graphWidth, isHead: commit.id == model.snapshot?.head,
+                                           graphWidth: graphWidth, layout: rowLayout, isHead: commit.id == model.snapshot?.head,
                                            selected: commit.id == model.selectedCommitID,
                                            labels: commit.refs.isEmpty ? [] : HistoryRefLabel.labels(commit.refs, overview: overview))
                                     .id(commit.id)
@@ -214,6 +217,7 @@ struct HistoryView: View {
                             }
                         }
                     }
+                    .onGeometryChange(for: CGFloat.self) { ($0.size.width / 10).rounded(.down) * 10 } action: { listWidth = $0 }
                     .onChange(of: model.selectedCommitID) { previous, id in
                         guard let id else { return }
                         // The graph already opens at its first row. Asking the lazy stack to find it forces another layout.
@@ -425,10 +429,31 @@ enum HistoryGraphMetrics {
     static func color(_ index: Int) -> Color { palette[index % palette.count] }
 }
 
+/// What a history row has room for. A row wider than the list would be centred in it, pushing the graph off the
+/// left edge, so on a narrow list the graph is cut to fewer lanes and the author, then the commit ID, are left out.
+struct HistoryRowLayout: Equatable {
+    /// Lanes the graph may take; the rest are clipped.
+    var lanes: Int
+    var showsAuthor: Bool
+    var showsID: Bool
+
+    /// `lanes` 0 means no graph (while filtering).
+    init(width: CGFloat, lanes: Int) {
+        guard width > 0 else { self.lanes = lanes; showsAuthor = true; showsID = true; return }
+        // The graph keeps at most about a quarter of the row, so the subject and labels always get room.
+        let graphLanes = Int((width * 0.25 - HistoryGraphMetrics.padding * 2) / HistoryGraphMetrics.laneWidth)
+        self.lanes = min(lanes, max(3, graphLanes))
+        let text = width - (lanes == 0 ? 0 : HistoryGraphMetrics.width(lanes: self.lanes))
+        showsAuthor = text >= 460
+        showsID = text >= 320
+    }
+}
+
 private struct HistoryRow: View {
     let commit: CommitNode
     let row: CommitGraphRow?
     let graphWidth: CGFloat
+    let layout: HistoryRowLayout
     let isHead: Bool
     let selected: Bool
     let labels: [HistoryRefLabel]
@@ -438,18 +463,27 @@ private struct HistoryRow: View {
             CommitGraphCell(row: row, isHead: isHead, isMerge: commit.isMerge)
                 .frame(width: graphWidth, height: HistoryGraphMetrics.rowHeight)
                 .clipped()
-            ForEach(labels, id: \.self) { label in RefBadge(label: label) }
+            if !labels.isEmpty {
+                // Labels outrank the subject: on a narrow row the subject gives way first, then the labels truncate.
+                HStack(spacing: 4) { ForEach(labels, id: \.self) { label in RefBadge(label: label) } }.layoutPriority(1)
+            }
             Text(commit.subject).themedFont(.system(size: 12), points: 12).lineLimit(1).truncationMode(.tail)
                 .fontWeight(isHead ? .semibold : .regular)
                 .foregroundStyle(commit.isMerge ? .secondary : .primary)
             Spacer(minLength: 8)
-            Text(commit.author).themedFont(.caption, points: 10).foregroundStyle(.secondary).lineLimit(1).frame(maxWidth: 120, alignment: .trailing)
+            if layout.showsAuthor {
+                Text(commit.author).themedFont(.caption, points: 10).foregroundStyle(.secondary).lineLimit(1).frame(maxWidth: 120, alignment: .trailing)
+            }
             Text(commit.date, format: .relative(presentation: .numeric)).themedFont(.caption.monospacedDigit(), points: 10).foregroundStyle(.secondary)
                 .lineLimit(1).frame(width: 82, alignment: .trailing)
-            Text(commit.shortID).themedFont(.caption.monospaced(), points: 10).foregroundStyle(.secondary).frame(width: 64, alignment: .leading)
+            if layout.showsID {
+                Text(commit.shortID).themedFont(.caption.monospaced(), points: 10).foregroundStyle(.secondary).frame(width: 64, alignment: .leading)
+            }
         }
         .padding(.trailing, 10)
-        .frame(height: HistoryGraphMetrics.rowHeight)
+        // Should a row still not fit, it overflows on the right; centring it would hide the graph.
+        .frame(maxWidth: .infinity, minHeight: HistoryGraphMetrics.rowHeight, maxHeight: HistoryGraphMetrics.rowHeight, alignment: .leading)
+        .clipped()
         .background(ThemeColor(token: .selectedFill, opacity: selected ? 1 : 0))
         .help(commit.subject)
     }

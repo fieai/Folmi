@@ -90,20 +90,23 @@ struct RefBadge: View {
         }
         HStack(spacing: 3) {
             Image(systemName: symbol).font(.system(size: 8, weight: .semibold))
-            Text(label.text).themedFont(.caption2.weight(label.isCurrent ? .semibold : .medium), points: 10).lineLimit(1)
+            // On a narrow history row the name truncates in the middle, keeping the prefix and the end readable;
+            // the remote's name gives way before it, and the counts never do.
+            Text(label.text).themedFont(.caption2.weight(label.isCurrent ? .semibold : .medium), points: 10)
+                .lineLimit(1).truncationMode(.middle).layoutPriority(1)
             if let remote = label.syncedRemote {
                 Image(systemName: "cloud").font(.system(size: 8, weight: .semibold)).foregroundStyle(.secondary)
                     .padding(.leading, 2)
                 Text(remote).themedFont(.caption2, points: 10).foregroundStyle(.secondary).lineLimit(1)
             }
-            if label.ahead > 0 { Text("↑\(label.ahead)").themedFont(.caption2.monospacedDigit().weight(.semibold), points: 10) }
-            if label.behind > 0 { Text("↓\(label.behind)").themedFont(.caption2.monospacedDigit().weight(.semibold), points: 10).foregroundStyle(.orange) }
+            if label.ahead > 0 { Text("↑\(label.ahead)").themedFont(.caption2.monospacedDigit().weight(.semibold), points: 10).fixedSize().layoutPriority(2) }
+            if label.behind > 0 { Text("↓\(label.behind)").themedFont(.caption2.monospacedDigit().weight(.semibold), points: 10).foregroundStyle(.orange).fixedSize().layoutPriority(2) }
         }
         .padding(.horizontal, 5).padding(.vertical, 1)
         .background(color.opacity(label.isCurrent ? 0.25 : 0.14), in: RoundedRectangle(cornerRadius: 4))
         .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(color.opacity(label.isCurrent ? 0.6 : 0), lineWidth: 1))
         .help(label.help)
-        .fixedSize()
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 

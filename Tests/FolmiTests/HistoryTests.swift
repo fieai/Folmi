@@ -13,6 +13,25 @@ final class HistoryTests: XCTestCase {
         CommitNode(id: id, parents: parents, shortID: id, author: "a", email: "e", date: Date(), refs: [], subject: id)
     }
 
+    func testNarrowHistoryRowsCutTheGraphAndDropColumnsInsteadOfOverflowing() {
+        let wide = HistoryRowLayout(width: 1200, lanes: 8)
+        XCTAssertEqual(wide.lanes, 8)
+        XCTAssertTrue(wide.showsAuthor && wide.showsID)
+        let medium = HistoryRowLayout(width: 700, lanes: 16)
+        XCTAssertLessThanOrEqual(HistoryGraphMetrics.width(lanes: medium.lanes), 700 * 0.25 + 1, "the graph keeps about a quarter")
+        XCTAssertTrue(medium.showsAuthor)
+        let narrow = HistoryRowLayout(width: 420, lanes: 16)
+        XCTAssertFalse(narrow.showsAuthor, "the author goes first")
+        XCTAssertTrue(narrow.showsID)
+        let tiny = HistoryRowLayout(width: 260, lanes: 16)
+        XCTAssertFalse(tiny.showsID)
+        XCTAssertEqual(tiny.lanes, 3, "the graph never drops below three lanes")
+        XCTAssertFalse(HistoryRowLayout(width: 500, lanes: 16).showsAuthor)
+        let filtering = HistoryRowLayout(width: 500, lanes: 0)
+        XCTAssertEqual(filtering.lanes, 0)
+        XCTAssertTrue(filtering.showsAuthor, "without a graph the text has the whole row")
+    }
+
     func testStraightHistoryStaysInOneLane() {
         let rows = CommitGraph.layout([node("c", ["b"]), node("b", ["a"]), node("a", [])])
         XCTAssertEqual(rows.map(\.lane), [0, 0, 0])
