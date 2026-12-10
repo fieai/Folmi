@@ -16,7 +16,7 @@ usage() {
   3 bump     VERSION 加一，CHANGELOG「未发布」改成这一版，刷新官网更新记录，提交并打 tag
   4 deploy   deploy.sh：打包、签名、公证 DMG，上传，发布官网
   5 push     推送 main 和 tag
-  6 release  GitHub Release（预发布），附 DMG 和 SHA256
+  6 release  GitHub Release（正式版），附 DMG 和 SHA256
 
 选项：
   --skip-tests   跳过第 2 步
@@ -93,7 +93,7 @@ if runs push; then
 fi
 if runs release; then
   step 'GitHub Release'
-  if (( dry_run )); then print -- "gh release create $tag --prerelease（附 dist/$name.dmg 和 .sha256）"; exit 0; fi
+  if (( dry_run )); then print -- "gh release create $tag --latest（附 dist/$name.dmg 和 .sha256）"; exit 0; fi
   [[ -s "dist/$name.dmg" && -s "dist/$name.dmg.sha256" ]] || fail "dist 里没有 $name.dmg，先完成 deploy"
   sha="$(awk '{ print $1 }' "dist/$name.dmg.sha256")"
   notes="${TMPDIR:-/tmp}/folmi-release-$version.md"
@@ -113,8 +113,8 @@ if runs release; then
     gh release upload "$tag" "dist/$name.dmg" "dist/$name.dmg.sha256" --clobber
     gh release edit "$tag" --notes-file "$notes"
   else
-    gh release create "$tag" "dist/$name.dmg" "dist/$name.dmg.sha256" --prerelease \
-      --title "Folmi $version 内测版" --notes-file "$notes" --verify-tag
+    gh release create "$tag" "dist/$name.dmg" "dist/$name.dmg.sha256" --latest \
+      --title "Folmi $version" --notes-file "$notes" --verify-tag
   fi
   print -- "\n已发布 Folmi $version：$(gh release view "$tag" --json url --jq .url)"
 fi
