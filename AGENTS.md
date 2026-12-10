@@ -7,6 +7,8 @@ Folmi 是一个原生 macOS 应用（SwiftUI + AppKit，macOS 14+，Apple Silico
 - `Sources/FolmiCore/`：Git 操作、差异、AI 事件、MCP 服务，不依赖界面。Git 都通过 `GitRepository`（actor）和 `GitProcess` 执行。
 - `Sources/Folmi/`：App 本体。状态集中在 `FolmiModel`（`@MainActor @Observable`），按功能拆成 `FolmiModel+*.swift` 和 `*Flow.swift`。
 - `Sources/FolmiHook/`：`folmi-hook`，Claude Code / Codex 的钩子程序和 MCP 入口。
+- `Sources/FolmiPTY/`（加上 C 写的 `FolmiPTYSpawn`）：`folmi-pty`，后台终端服务，Folmi 退出、升级后终端继续运行，再打开时接回。
+- `Sources/FolmiCLI/`：`folmi` 终端命令。`Sources/FolmiFinderExtension/`：Finder 右键菜单。
 - `Tests/FolmiCoreTests`、`Tests/FolmiTests`；`scripts/` 是构建、测试、发版脚本；`site/` 是官网；`docs/direction.md` 是产品方向。
 
 ## 构建和测试

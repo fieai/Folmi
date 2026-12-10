@@ -1,7 +1,7 @@
 # 选中就能问 AI，Codex 会话管理
 
 日期：2026-10-28  
-状态：交互已定（2026-10-28）；第 1、2、3 步已实施，第 3 步的「回到会话」和第 2 步的顶部胶囊提醒还没做。实验只接 Codex（`@agentclientprotocol/codex-acp`），代码保留 `AgentKind`，以后 Claude 照着接。
+状态：交互已定（2026-10-28）；第 1、2、3 步已实施，第 3 步的「回到会话」和第 2 步的顶部胶囊提醒还没做。最初只接 Codex（`@agentclientprotocol/codex-acp`）；后来 Claude 也照着接上了（`@agentclientprotocol/claude-agent-acp`，见 `AgentKind`），装了两个时新建会话可以选。
 
 ## 要解决什么
 

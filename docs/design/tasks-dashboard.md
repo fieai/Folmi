@@ -1,7 +1,7 @@
 # 待办面板
 
 日期：2026年10月26日
-状态：**设计，待确认。** 样式稿见 [tasks-dashboard-mockup.html](tasks-dashboard-mockup.html)。
+状态：**已实现**（0.11.0，2026-10-27），按下面「以随手记为主」的调整做的；现状见 [产品方向](../direction.md)。样式稿见 [tasks-dashboard-mockup.html](tasks-dashboard-mockup.html)。
 
 ## 2026-10-26 调整：以随手记为主
 

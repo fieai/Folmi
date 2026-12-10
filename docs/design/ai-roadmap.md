@@ -177,7 +177,7 @@ ACP（Agent Client Protocol）是编辑器驱动 agent 的通用协议，stdio J
 
 - Core 新增 `ACPClient.swift`：启动适配器进程，处理 JSON-RPC 的会话、流式消息、权限回调。会话记录存在 `<gitdir>/folmi/sessions/`。
 - AI 标签顶部选择 agent：Claude Code / Codex，只列出本机能找到的。
-- 和终端的关系：两边可以同时开。AI 标签里的会话同样会触发 hooks，所以胶囊、整批撤回、回放不区分改动来自哪边。
+- 和终端的关系：两边可以同时开。AI 标签里的会话同样会触发 hooks，所以胶囊、整批撤回、按轮次看不区分改动来自哪边。
 - 现在的 `AIAssistCard(docked: true)` 退回成就地卡片专用，AI 标签换成会话视图。
 
 ### 实施前要定的事

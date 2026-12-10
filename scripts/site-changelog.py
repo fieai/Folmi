@@ -94,7 +94,7 @@ def render(entries):
             title = "<span>" + inline(entry["title"]) + "</span>"
             opened = False
         parts.append("      <details%s><summary>%s</summary>%s</details>" % (" open" if opened else "", title, body(entry["lines"])))
-    version = "v%s · 内测中 · %s 发布" % (latest["version"], latest["date"]) if latest else "内测中"
+    version = "v%s · %s 发布" % (latest["version"], latest["date"]) if latest else ""
     return "\n".join(parts), version
 
 
