@@ -37,7 +37,7 @@
 | <kbd>⌘Z</kbd> | 撤销上一步验收 |
 
 > [!NOTE]
-> 预发布版使用 Developer ID 签名，尚未完成 Apple 公证。可以用 `shasum -a 256` 对照 Release 中的校验值。如果 macOS 阻止打开，前往「系统设置 → 隐私与安全性」，选择「仍要打开」。
+> 预发布版使用 Developer ID 签名，并已通过 Apple 公证（0.22.4 起），第一次打开不需要到系统设置里手动允许。可以用 `shasum -a 256` 对照 Release 中的校验值。
 
 ## 功能
 

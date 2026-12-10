@@ -2,6 +2,12 @@
 
 每个版本改了什么。版本号见 [VERSION](VERSION)，安装包在 [Releases](https://github.com/fieai/Folmi/releases)。
 
+## 未发布
+
+### 改进
+
+- 安装包通过了 Apple 公证。下载后第一次打开，macOS 只会问一句是否打开从互联网下载的应用，不再拦下，也不用到「系统设置 → 隐私与安全性」里点「仍要打开」。安装包文件名也短了，不再带 `SIGNED-NOT-NOTARIZED-BETA`。
+
 ## 0.22.3 — 2026-12-10
 
 ### 修复

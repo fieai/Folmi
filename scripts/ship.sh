@@ -1,6 +1,6 @@
 #!/bin/zsh
-# One command for a release: check, test, bump (VERSION, CHANGELOG, website 更新记录, commit, tag), build and sign
-# the DMG and publish it with the website (deploy.sh), push, then the GitHub Release with the DMG attached.
+# One command for a release: check, test, bump (VERSION, CHANGELOG, website 更新记录, commit, tag), build, sign and
+# notarize the DMG and publish it with the website (deploy.sh), push, then the GitHub Release with the DMG attached.
 set -euo pipefail
 app_root="${0:A:h:h}"
 cd "$app_root"
@@ -14,7 +14,7 @@ usage() {
   1 check    在 main 上、工作区干净、不落后 origin、工具齐全
   2 test     scripts/test.sh 全部测试
   3 bump     VERSION 加一，CHANGELOG「未发布」改成这一版，刷新官网更新记录，提交并打 tag
-  4 deploy   deploy.sh：打包签名 DMG、上传、发布官网
+  4 deploy   deploy.sh：打包、签名、公证 DMG，上传，发布官网
   5 push     推送 main 和 tag
   6 release  GitHub Release（预发布），附 DMG 和 SHA256
 
@@ -78,7 +78,7 @@ fi
 version="$(<VERSION)"
 (( dry_run )) && [[ -n "$how" ]] && version="$(python3 scripts/bump.py "$how" --dry-run | sed -nE 's/^版本：.* → ([0-9.]+).*/\1/p')"
 tag="v$version"
-name="Folmi-v${version}-macOS-arm64-SIGNED-NOT-NOTARIZED-BETA"
+name="Folmi-v${version}-macOS-arm64"
 if (( ! dry_run )) && (( start >= 4 )); then
   git rev-parse -q --verify "refs/tags/$tag" >/dev/null || fail "没有 tag $tag：版本还没 bump，重新运行整条命令"
 fi
@@ -105,7 +105,7 @@ if runs release; then
     print -- "\`\`\`sh\nshasum -a 256 $name.dmg\n\`\`\`\n"
     print -- '## 安装\n'
     print -- '1. 打开 DMG，把 Folmi 拖进「应用程序」。'
-    print -- '2. 这个版本已用 Developer ID 签名，但还没有完成 Apple 公证。第一次打开如果被系统阻止，请到「系统设置 → 隐私与安全性」点「仍要打开」。\n'
+    print -- '2. 这个版本已用 Developer ID 签名并通过 Apple 公证，第一次打开时在系统提示里点「打开」即可。\n'
     print -- '## 这一版有什么\n'
     python3 scripts/bump.py notes "$version"
   } > "$notes"
