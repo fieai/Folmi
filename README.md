@@ -10,10 +10,10 @@
 
 [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-222429?logo=apple)](https://folmi.mindmesh.site/#download)
 ![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-arm64-222429)
-[![Release](https://img.shields.io/github/v/release/fieai/Folmi?include_prereleases&label=release&color=222429)](https://github.com/fieai/Folmi/releases)
+[![Release](https://img.shields.io/github/v/release/zctd-tech/Folmi?include_prereleases&label=release&color=222429)](https://github.com/zctd-tech/Folmi/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-222429)](LICENSE)
 
-[下载 macOS 版](https://folmi.mindmesh.site/#download) · [GitHub Releases](https://github.com/fieai/Folmi/releases) · [快速开始](#快速开始) · [从源码构建](#从源码构建) · [更新记录](CHANGELOG.md)
+[下载 macOS 版](https://folmi.mindmesh.site/#download) · [GitHub Releases](https://github.com/zctd-tech/Folmi/releases) · [快速开始](#快速开始) · [从源码构建](#从源码构建) · [更新记录](CHANGELOG.md)
 
 </div>
 
@@ -24,7 +24,7 @@
 
 ## 快速开始
 
-1. 从[官网](https://folmi.mindmesh.site/#download)或 [GitHub Releases](https://github.com/fieai/Folmi/releases)下载 DMG，把 Folmi 拖进「应用程序」。需要 Apple Silicon Mac 和 macOS 14 或更新版本。
+1. 从[官网](https://folmi.mindmesh.site/#download)或 [GitHub Releases](https://github.com/zctd-tech/Folmi/releases)下载 DMG，把 Folmi 拖进「应用程序」。需要 Apple Silicon Mac 和 macOS 14 或更新版本。
 2. 在「文件」菜单选「创建演示仓库」试用，或者按 <kbd>⌘O</kbd> 打开自己的 Git 仓库。
 3. 打开「全部改动」，按下面的快捷键验收。**收下就是 Git 暂存**，处理完可以直接检查暂存区再提交。
 4. 使用 Claude Code 或 Codex 时，可在打开仓库后按 <kbd>⌘K</kbd>，选「接入 agent…」，按提示配置钩子和 MCP。接入后可以按 AI 的轮次查看改动。
@@ -52,7 +52,7 @@
 使用 Apple Silicon Mac、Xcode 26 或更新版本，以及 Xcode 的 Metal 工具链。Metal 工具链可通过 Xcode 的组件设置或 `xcodebuild -downloadComponent MetalToolchain` 安装。
 
 ```sh
-git clone https://github.com/fieai/Folmi.git
+git clone https://github.com/zctd-tech/Folmi.git
 cd Folmi
 swift build
 ./scripts/test.sh
@@ -84,7 +84,7 @@ open -n dist/Folmi-EditorPreview.app --args --demo --workspace-file /tmp/Folmi-D
 
 ## 参与贡献
 
-欢迎提 [Issue](https://github.com/fieai/Folmi/issues) 或 Pull Request。报告问题时可以附上 Folmi 和 macOS 版本、复现步骤，以及可以公开的截图。开始较大的改动前，可以先看 [产品方向](docs/direction.md)。
+欢迎提 [Issue](https://github.com/zctd-tech/Folmi/issues) 或 Pull Request。报告问题时可以附上 Folmi 和 macOS 版本、复现步骤，以及可以公开的截图。开始较大的改动前，可以先看 [产品方向](docs/direction.md)。
 
 提交前可运行 `SKIP_PERF=1 ./scripts/check.sh`，检查编译、测试和打包。App 测试会打开本机窗口，GitHub CI 负责构建和核心测试。维护者有性能测试用仓库时，可以运行完整的 `./scripts/check.sh`。
 

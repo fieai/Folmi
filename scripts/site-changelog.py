@@ -31,7 +31,7 @@ def inline(text):
             out.append('<a href="%s" target="_blank" rel="noopener">%s</a>' % (escape(url), escape(label, quote=False)))
         else:
             # A path in the repository (VERSION, LICENSE…): link it on GitHub.
-            out.append('<a href="https://github.com/fieai/Folmi/blob/main/%s" target="_blank" rel="noopener">%s</a>'
+            out.append('<a href="https://github.com/zctd-tech/Folmi/blob/main/%s" target="_blank" rel="noopener">%s</a>'
                        % (escape(url), escape(label, quote=False)))
         last = match.end()
     out.append(escape(text[last:], quote=False))
