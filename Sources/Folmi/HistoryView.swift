@@ -104,7 +104,7 @@ struct HistoryView: View {
     // MARK: Graph
 
     @ViewBuilder private var graphArea: some View {
-        if branchListHidden || model.historyPath != nil {
+        if branchListHidden || model.historyPath != nil || model.historyComparison != nil {
             graphList
         } else {
             HSplitView {
@@ -118,48 +118,19 @@ struct HistoryView: View {
         let filtered = filteredHistory
         // A path filter skips commits, so the lanes would not connect: the graph is left out, as when filtering.
         let querying = model.historySearch != nil || !historyQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let filtering = querying || model.historyPath != nil
+        let filtering = querying || model.historyPath != nil || model.historyComparison != nil
         let lanes = min(HistoryGraphMetrics.maximumLanes, model.historyLaneCount)
         let rowLayout = HistoryRowLayout(width: listWidth, lanes: filtering ? 0 : lanes)
         let graphWidth = filtering ? 0 : HistoryGraphMetrics.width(lanes: rowLayout.lanes)
         let rowsByID = filtering ? [:] : model.historyRowsByID
         let overview = model.branchOverview
+        let comparison = model.historyComparison
         return VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                if model.historyPath == nil {
-                    Button { model.setBranchListHidden(!branchListHidden) } label: {
-                        Image(systemName: "sidebar.left").foregroundStyle(branchListHidden ? .secondary : .primary)
-                    }
-                    .buttonStyle(.plain)
-                    .help(branchListHidden ? "显示分支列表" : "收起分支列表")
-                    .accessibilityLabel(branchListHidden ? "显示分支列表" : "收起分支列表")
-                    .accessibilityIdentifier("history-branch-list-toggle")
-                }
-                Text("\(model.history.count) 个提交").themedFont(.caption.weight(.medium), points: 10)
-                if let search = model.historySearch {
-                    Text("搜索「\(search)」").themedFont(.caption, points: 10).foregroundStyle(.secondary).lineLimit(1)
-                } else if querying {
-                    Text("筛选到 \(filtered.count) 个").themedFont(.caption, points: 10).foregroundStyle(.secondary)
-                }
-                if model.historyLoading { WaitingIndicator().controlSize(.mini) }
-                Spacer()
-                if let head = model.snapshot?.head {
-                    Button { historyQuery = ""; Task { await model.revealCommit(head) } } label: {
-                        Image(systemName: "scope")
-                    }
-                    .buttonStyle(.plain).foregroundStyle(.secondary)
-                    .disabled(model.selectedCommitID == head)
-                    .help("回到当前提交")
-                    .accessibilityLabel("回到当前提交").accessibilityIdentifier("history-reveal-head")
-                }
-                if model.historyPath == nil {
-                    historyScopePicker
-                } else {
-                    Text("当前分支中改过此文件的提交（含改名前）")
-                        .themedFont(.caption2, points: 10).foregroundStyle(.secondary)
-                }
+            if let comparison, model.historyPath == nil {
+                comparisonHeader(comparison)
+            } else {
+                graphHeader(querying: querying, filteredCount: filtered.count)
             }
-            .padding(.horizontal, 12).frame(height: 28)
             if let path = model.historyPath {
                 HStack(spacing: 6) {
                     Image(systemName: "doc.text").foregroundStyle(.secondary)
@@ -200,20 +171,25 @@ struct HistoryView: View {
                     ScrollView {
                         LazyVStack(spacing: 0) {
                             ForEach(filtered) { commit in
+                                let labels = commit.refs.isEmpty ? [] : HistoryRefLabel.labels(commit.refs, overview: overview)
                                 HistoryRow(commit: commit, row: filtering ? nil : rowsByID[commit.id],
                                            graphWidth: graphWidth, layout: rowLayout, isHead: commit.id == model.snapshot?.head,
-                                           selected: commit.id == model.selectedCommitID,
-                                           labels: commit.refs.isEmpty ? [] : HistoryRefLabel.labels(commit.refs, overview: overview))
-                                    .id(commit.id)
-                                    .contentShape(Rectangle())
-                                    .onTapGesture {
-                                        focused = true
-                                        Task { await model.selectCommit(commit.id) }
+                                           selected: commit.id == model.selectedCommitID, labels: labels) { branch, side in
+                                    model.setHistoryComparison(.init(localRef: "refs/heads/" + branch, side: side))
+                                }
+                                .id(commit.id)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    focused = true
+                                    Task {
+                                        guard model.historyComparison == comparison else { return }
+                                        await model.selectCommit(commit.id)
                                     }
-                                    .accessibilityElement(children: .combine)
-                                    .accessibilityAddTraits(commit.id == model.selectedCommitID ? [.isButton, .isSelected] : .isButton)
-                                    .accessibilityAction { Task { await model.selectCommit(commit.id) } }
-                                    .contextMenu { rowMenu(commit) }
+                                }
+                                .accessibilityElement(children: labels.contains { $0.ahead > 0 || $0.behind > 0 } ? .contain : .combine)
+                                .accessibilityAddTraits(commit.id == model.selectedCommitID ? [.isButton, .isSelected] : .isButton)
+                                .accessibilityAction { Task { await model.selectCommit(commit.id) } }
+                                .contextMenu { rowMenu(commit) }
                             }
                         }
                     }
@@ -265,7 +241,75 @@ struct HistoryView: View {
             if id != nil { PerfLog.uiFrame("history.select") }
         }
         .onChange(of: model.repositoryURL) { _, _ in historyQuery = "" }
+        .onChange(of: model.historyComparison) { _, _ in historyQuery = "" }
         .onChange(of: model.historyPath) { _, path in if path != nil { historyQuery = model.historySearch ?? "" } }
+    }
+
+    private func graphHeader(querying: Bool, filteredCount: Int) -> some View {
+        HStack(spacing: 8) {
+            if model.historyPath == nil {
+                Button { model.setBranchListHidden(!branchListHidden) } label: {
+                    Image(systemName: "sidebar.left").foregroundStyle(branchListHidden ? .secondary : .primary)
+                }
+                .buttonStyle(.plain)
+                .help(branchListHidden ? "显示分支列表" : "收起分支列表")
+                .accessibilityLabel(branchListHidden ? "显示分支列表" : "收起分支列表")
+                .accessibilityIdentifier("history-branch-list-toggle")
+            }
+            Text("\(model.history.count) 个提交").themedFont(.caption.weight(.medium), points: 10)
+            if let search = model.historySearch {
+                Text("搜索「\(search)」").themedFont(.caption, points: 10).foregroundStyle(.secondary).lineLimit(1)
+            } else if querying {
+                Text("筛选到 \(filteredCount) 个").themedFont(.caption, points: 10).foregroundStyle(.secondary)
+            }
+            if model.historyLoading { WaitingIndicator().controlSize(.mini) }
+            Spacer()
+            if let head = model.snapshot?.head {
+                Button { historyQuery = ""; Task { await model.revealCommit(head) } } label: {
+                    Image(systemName: "scope")
+                }
+                .buttonStyle(.plain).foregroundStyle(.secondary)
+                .disabled(model.selectedCommitID == head)
+                .help("回到当前提交")
+                .accessibilityLabel("回到当前提交").accessibilityIdentifier("history-reveal-head")
+            }
+            if model.historyPath == nil {
+                historyScopePicker
+            } else {
+                Text("当前分支中改过此文件的提交（含改名前）")
+                    .themedFont(.caption2, points: 10).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 12).frame(height: 28)
+    }
+
+    private func comparisonHeader(_ comparison: BranchOverview.Comparison) -> some View {
+        let pair = comparison.branches(in: model.branchOverview)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Button { model.setHistoryComparison(nil) } label: {
+                    Label("返回历史", systemImage: "chevron.backward")
+                }
+                .buttonStyle(.borderless)
+                if let pair {
+                    Text("\(pair.local.name) 与 \(pair.upstream.name)")
+                        .lineLimit(1).truncationMode(.middle).help("\(pair.local.name) 与 \(pair.upstream.name)")
+                } else {
+                    Text("此分支或它跟踪的上游已不存在").foregroundStyle(.secondary)
+                }
+                Spacer()
+                if model.historyLoading { WaitingIndicator().controlSize(.mini) }
+            }
+            if let pair {
+                let side = Binding(get: { comparison.side }, set: {
+                    model.setHistoryComparison(.init(localRef: comparison.localRef, side: $0))
+                })
+                ThemedSegmented(options: [(BranchOverview.Comparison.Side.local, "本分支独有 \(pair.local.ahead ?? 0)"),
+                                          (.upstream, "上游独有 \(pair.local.behind ?? 0)")], selection: side)
+                    .controlSize(.small).accessibilityIdentifier("history-upstream-side")
+            }
+        }
+        .themedFont(.callout, points: 12).padding(.horizontal, 12).padding(.top, 5)
     }
 
     private var historyScopePicker: some View {
@@ -284,6 +328,7 @@ struct HistoryView: View {
     private func historyEmptyMessage(querying: Bool) -> String {
         if model.historySearch != nil { return "没有匹配的提交说明。" }
         if querying { return "已加载的记录里没有匹配项。按回车搜索更早的提交。" }
+        if model.historyComparison != nil, model.historyPath == nil { return "这一边没有独有的提交。" }
         return model.historyPath == nil ? "还没有提交记录。" : "当前分支没有改过这个文件的提交。"
     }
 
@@ -457,6 +502,7 @@ private struct HistoryRow: View {
     let isHead: Bool
     let selected: Bool
     let labels: [HistoryRefLabel]
+    let compare: (String, BranchOverview.Comparison.Side) -> Void
 
     var body: some View {
         HStack(spacing: 8) {
@@ -465,7 +511,12 @@ private struct HistoryRow: View {
                 .clipped()
             if !labels.isEmpty {
                 // Labels outrank the subject: on a narrow row the subject gives way first, then the labels truncate.
-                HStack(spacing: 4) { ForEach(labels, id: \.self) { label in RefBadge(label: label) } }.layoutPriority(1)
+                HStack(spacing: 4) {
+                    ForEach(labels, id: \.self) { label in
+                        RefBadge(label: label) { compare(label.text, $0) }
+                    }
+                }
+                .layoutPriority(1)
             }
             Text(commit.subject).themedFont(.system(size: 12), points: 12).lineLimit(1).truncationMode(.tail)
                 .fontWeight(isHead ? .semibold : .regular)

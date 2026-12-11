@@ -274,7 +274,8 @@ struct DoneState: View {
                 } else {
                     Image(systemName: "checkmark.circle.fill").font(.system(size: 40, weight: .light)).foregroundStyle(.themed(.added))
                 }
-                Text(Self.title()).themedFont(.title3.weight(.semibold), points: 15)
+                let remoteUnknown = model.snapshot?.remotes.isEmpty == false && (model.lastFetch == nil || model.fetchProblem != nil)
+                Text(remoteUnknown ? "工作区干净" : Self.title()).themedFont(.title3.weight(.semibold), points: 15)
                 if let line = model.daySummaryLine {
                     Text(line + (summary?.hasUpstream == true && (summary?.commitsToday ?? 0) > 0 && model.inReviewCount == 0 ? "，都已推送" : ""))
                         .themedFont(.callout, points: 12).foregroundStyle(.secondary)
@@ -298,17 +299,18 @@ struct DoneState: View {
                     Text(line).themedFont(.callout, points: 12).foregroundStyle(.secondary)
                 }
                 if let behind = summary?.behind, behind > 0 {
-                    Text("有 \(behind) 个提交待拉取").themedFont(.callout, points: 12).foregroundStyle(.secondary)
+                    let cached = model.lastFetch == nil || model.fetchProblem != nil
+                    Text(cached ? "上次记录有 \(behind) 个提交待拉取" : "有 \(behind) 个提交待拉取")
+                        .themedFont(.callout, points: 12).foregroundStyle(.secondary)
                     Button("拉取…", action: model.preparePull).buttonStyle(.folmiProminent).disabled(model.busy)
                         .accessibilityIdentifier("clean-workspace-pull")
-                    Text("根据最近 fetch 的本地追踪状态；拉取前会重新检查远端。")
-                        .themedFont(.caption2, points: 10).foregroundStyle(.secondary)
                 }
                 if let unpushed = summary?.unpushed, unpushed > 0 {
                     Text("还有 \(unpushed) 个提交没有推送").themedFont(.callout, points: 12).foregroundStyle(.secondary)
                     Button("推送…", action: model.prepareDelivery).buttonStyle(.folmiProminent).disabled(model.busy)
                 }
             }
+            RemoteCheckStatus(model: model)
             if let label = model.undoLabel {
                 Button("撤销：\(label.prefix(36))", action: model.undoGitOperation).controlSize(.small).disabled(model.busy)
             }

@@ -848,6 +848,7 @@ footer .right { margin-left: auto; display: flex; gap: 18px } footer a { text-de
   <div class="wrap">
     <div class="changelog">
 <!-- changelog:start -->
+      <details><summary><span>下一个版本<span class="tag">开发中</span></span></summary><h4>新增</h4><ul><li>分支旁可以直接检查远端。发现当前分支落后时，点「拉取」即可预览提交。工作区干净时也能看到上次成功检查的时间，检查失败可以重试。</li><li>历史页可以点分支的 ↑↓ 数字，对照这个分支和它实际跟踪的上游，逐笔看各自独有的提交和文件差异。远端名称旁会汇总本次取回新增、更新和删除的分支。</li></ul><h4>修复</h4><ul><li>手动检查和后台取回同时发生时，会等待同一次取回完成再显示拉取预览。取回失败时保留上次成功检查的时间。</li></ul></details>
       <details open><summary><span>v0.22.4<span class="when">2026-12-10</span><span class="tag">最新</span></span></summary><h4>改进</h4><ul><li>安装包通过了 Apple 公证。下载后第一次打开，macOS 只会问一句是否打开从互联网下载的应用，不再拦下，也不用到「系统设置 → 隐私与安全性」里点「仍要打开」。安装包文件名也短了，不再带 <code>SIGNED-NOT-NOTARIZED-BETA</code>。</li></ul></details>
       <details><summary><span>v0.22.3<span class="when">2026-12-10</span></span></summary><h4>修复</h4><ul><li>窗口较窄时，历史页的提交列表会整体往右偏：图左边被挤出去，分支标签行看不到线，说明只剩一个字。现在窄的时候图只占约四分之一宽，放不下的分支线截掉；作者、提交号依次不显示；分支名在中间省略，提交列表不再超出边界。</li></ul></details>
       <details><summary><span>v0.22.2<span class="when">2026-12-09</span></span></summary><h4>修复</h4><ul><li>「拉取」「重新取回」「拿回」「推送」「创建 PR」等按钮的文字没居中，偏右一点：左边总空着转圈的位置。现在只在转圈时才占位。</li></ul></details>

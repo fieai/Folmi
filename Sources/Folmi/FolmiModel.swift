@@ -53,7 +53,7 @@ final class FolmiModel {
     var selectedLines: [String: Set<Int>] = [:]
     var draftMessage = "" { didSet { scheduleSave() } }
     var amendLast = false { didSet { scheduleSave() } }
-    var busy = false
+    var busy = false { didSet { if !busy { resumeFetchStatusRead() } } }
     var projectReadStatus: String?
     var gitStartupState: GitStartupState = .unchecked
     var gitInstallMessage: String?
@@ -68,7 +68,7 @@ final class FolmiModel {
     var showCommitComposer = false
     var activity: [ActivityEntry] = []
     var isDemo = false
-    var showDelivery = false
+    var showDelivery = false { didSet { if !showDelivery { resumeFetchStatusRead() } } }
     var showPull = false
     var showStashes = false
     var stashEntries: [StashEntry] = []
@@ -79,11 +79,13 @@ final class FolmiModel {
     var pullKind: GitRepository.PullKind = .fastForward
     var pullLoading = false
     var pullProblem: String?
-    /// When the last background fetch finished, and why it failed (shown in the pull sheet, never as an alert).
+    /// Only advance the success time once the matching tracking state is available to the UI.
     var lastFetch: Date?
     var fetchProblem: String?
+    var remoteFetchChanges: [RemoteBranchChange] = []
     @ObservationIgnored var fetchTask: Task<Void, Never>?
-    @ObservationIgnored var fetching = false
+    var fetchJobs: [URL: Task<Bool, Never>] = [:]
+    var fetching: Bool { repositoryURL.map { fetchJobs[$0] != nil } ?? false }
     /// A pull stopped on a conflict: HEAD before it started, per project, so finishing it is still one ⌘Z.
     @ObservationIgnored var pullStartHeads: [String: PullStart] = [:]
     var showActivity = false
@@ -199,6 +201,7 @@ final class FolmiModel {
     var historyRequestedLimit = FolmiModel.historyLimit
     var historyHasMore = false
     var historyScope: GitRepository.HistoryScope = .focus
+    var historyComparison: BranchOverview.Comparison?
     /// Branches and tags for the history page's branch list, read with the graph.
     var branchOverview: BranchOverview = .empty { didSet { branchOverviewRevision &+= 1 } }
     private(set) var branchOverviewRevision: UInt64 = 0
@@ -427,6 +430,7 @@ final class FolmiModel {
     @ObservationIgnored private var backgroundRefreshPending = false
     /// A refresh that was asked for while another ran needs the ref reads too (not only work tree files changed).
     @ObservationIgnored private var pendingFullRefresh = false
+    @ObservationIgnored private var fetchStatusWaiter: CheckedContinuation<Bool, Never>?
     /// Number of background refreshes that found a real change and updated the snapshot.
     @ObservationIgnored private(set) var autoRefreshCount = 0
 
@@ -696,6 +700,9 @@ final class FolmiModel {
         cancelProjectSearch()
         projectSearchQuery = ""
         projectSearchResult = nil
+        fetchStatusWaiter?.resume(returning: false); fetchStatusWaiter = nil
+        lastFetch = nil; fetchProblem = nil; remoteFetchChanges = []
+        showPull = false; pullPlan = nil; pullLoading = false; pullProblem = nil
         repository = candidate; commandEnvironment = environment; repositoryURL = state.root; snapshot = state; isDemo = demo
         if !projects.contains(where: { $0.rootPath == state.root.path }) {
             let name = demo ? "演示项目 \(projects.filter(\.isDemo).count + 1)" : state.root.lastPathComponent
@@ -795,7 +802,7 @@ final class FolmiModel {
         historyFilterFields = []; historyRevision &+= 1; historyLayout = CommitGraph.Layout()
         commitDetails = [:]; historyAbilities = [:]; selectedCommitAbilities = nil
         historyRequestedLimit = Self.historyLimit; historyHasMore = false; historyPath = nil
-        historyScope = HistoryBranchMode.scope(saved: settings.historyMode, refs: settings.historyRefs); historySearch = nil
+        historyScope = HistoryBranchMode.scope(saved: settings.historyMode, refs: settings.historyRefs); historySearch = nil; historyComparison = nil
         branchOverview = .empty
         refPrompt = nil; branchSwitchPrompt = nil; discardPrompt = nil
         stashRequest = UUID(); stashEntries = []; stashPlans = [:]
@@ -856,6 +863,18 @@ final class FolmiModel {
             MainActor.assumeIsolated { self?.refreshInBackground(worktreeOnly: !gitChanged) }
         }
     }
+    /// A fetch and the filesystem watcher share the status reader. Join the first full pass started after the fetch.
+    func refreshFetchedStatus() async -> Bool {
+        guard !gitStartupState.blocksGit, repository != nil, repositoryURL != nil else { return false }
+        return await withCheckedContinuation { continuation in
+            fetchStatusWaiter = continuation
+            refreshInBackground()
+        }
+    }
+    private func resumeFetchStatusRead() {
+        if fetchStatusWaiter != nil, !busy, !showDelivery { refreshInBackground() }
+    }
+
     /// Quietly re-reads Git status after outside changes (terminal, other tools, focus return).
     /// Nothing is replaced when the status is unchanged; line selections survive when their file's diff is unchanged.
     /// `worktreeOnly`: the watcher saw only work tree files change, so branches, commits and stashes are kept when
@@ -871,13 +890,26 @@ final class FolmiModel {
         pendingFullRefresh = false
         backgroundRefreshing = true
         backgroundRefreshPending = false
+        let fetchWaiter = fetchStatusWaiter
+        fetchStatusWaiter = nil
         let editor = editorWorkspace
         Task {
             // The editor can follow disk changes while Git reads the new status.
             async let reloadedEditor: Void = Self.refreshEditorFromDisk(editor)
             Task(priority: .utility) { await readAIEventsInBackground() }
+            var accepted = false
+            var retryRead = false
             defer {
                 backgroundRefreshing = false
+                if let fetchWaiter {
+                    if retryRead, self.repository === repository {
+                        fetchStatusWaiter = fetchWaiter
+                        backgroundRefreshPending = true
+                        pendingFullRefresh = true
+                    } else {
+                        fetchWaiter.resume(returning: accepted)
+                    }
+                }
                 if backgroundRefreshPending { refreshInBackground(worktreeOnly: true) }
             }
             let interval = Perf.signposter.beginInterval("Git status refresh")
@@ -901,10 +933,11 @@ final class FolmiModel {
             } else {
                 gitStatusElapsed = nil
             }
-            guard let next = loaded, repositoryURL == root, !busy, let current = snapshot else { return }
+            guard let next = loaded, self.repository === repository, let current = snapshot else { return }
+            guard !busy else { retryRead = true; return }
             guard next.fingerprint != current.fingerprint || next.branch != current.branch || next.head != current.head ||
                   next.branches != current.branches || next.remotes != current.remotes || next.remoteBranches != current.remoteBranches ||
-                  next.stashCount != current.stashCount || next.unpushed != current.unpushed else { return }
+                  next.stashCount != current.stashCount || next.unpushed != current.unpushed else { accepted = true; return }
             let trace = PerfLog.matchesUIRefresh(next) ? PerfLog.uiTrace(for: "allChanges.refreshFrame") : nil
             if let trace {
                 // A watcher refresh can already be reading when the fixture makes its edit.
@@ -916,13 +949,15 @@ final class FolmiModel {
             let setupStarted = ContinuousClock.now
             let pathsChanged = Set(next.files.map(\.path)) != Set(current.files.map(\.path))
             let listInput = await ChangeListInput.prepare(next)
-            guard repositoryURL == root, !busy, snapshot?.fingerprint == current.fingerprint else { return }
+            guard self.repository === repository else { return }
+            guard !busy, snapshot?.fingerprint == current.fingerprint else { retryRead = true; return }
             if next.head != current.head || next.fingerprint != current.fingerprint { deliveryPlan = nil }
             noteExternalChanges(from: current, to: next)
             let applied = ContinuousClock.now
             PerfLog.resetBodies()
             changeListInput = listInput
             snapshot = next
+            accepted = true
             autoRefreshCount += 1
             scheduleCommitSuggestion()
             scheduleCommitCheck()

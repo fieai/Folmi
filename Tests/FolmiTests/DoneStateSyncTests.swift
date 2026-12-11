@@ -49,6 +49,49 @@ final class DoneStateSyncTests: XCTestCase {
         XCTAssertEqual(model.daySummary?.behind, 0)
     }
 
+    /// An unchanged tracking ref must not make a failed or unattempted check look current.
+    @MainActor
+    func testRemoteControlsShowFreshnessAndKeepLastSuccessAfterFailure() async throws {
+        let model = makeModel(ahead: 0, behind: 0)
+        let root = try XCTUnwrap(model.snapshot?.root)
+        model.repositoryURL = root
+        let size = NSSize(width: 300, height: 420)
+        let host = NSHostingView(rootView: VStack {
+            RemoteToolbarButton(model: model)
+            DoneState(model: model)
+        }.frame(width: size.width, height: size.height))
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false; window.contentView = host; window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        func visible() async throws -> String {
+            try await Task.sleep(for: .milliseconds(300))
+            return try ScreenText.read(host, scale: 3).replacingOccurrences(of: " ", with: "")
+        }
+
+        let unchecked = try await visible()
+        XCTAssertTrue(unchecked.contains("尚未检查远端"), unchecked)
+        XCTAssertFalse(unchecked.contains("一致"), unchecked)
+
+        let job = Task { try? await Task.sleep(for: .seconds(10)); return true }
+        defer { job.cancel() }
+        model.fetchJobs[root] = job
+        let checking = try await visible()
+        XCTAssertTrue(checking.contains("正在检查远端"), checking)
+        model.fetchJobs[root] = nil
+
+        model.lastFetch = Date()
+        let checked = try await visible()
+        XCTAssertTrue(checked.contains("一致"), checked)
+        XCTAssertTrue(checked.contains("刚刚检查"), checked)
+
+        model.fetchProblem = "连接远端超时"
+        let failed = try await visible()
+        XCTAssertTrue(failed.contains("重试检查"), failed)
+        XCTAssertTrue(failed.contains("检查远端失败"), failed)
+        XCTAssertTrue(failed.contains("上次成功检查"), failed)
+        XCTAssertFalse(failed.contains("一致"), failed)
+    }
+
     /// The title changes from day to day but not within a day.
     func testDoneTitleStaysForTheDayAndRotates() {
         var calendar = Calendar(identifier: .gregorian); calendar.timeZone = TimeZone(identifier: "UTC")!

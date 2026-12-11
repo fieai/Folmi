@@ -86,6 +86,7 @@ extension FolmiModel {
     /// Opens the history page filtered to the commits that changed `path`.
     func showFileHistory(_ path: String) {
         guard !busy else { return }
+        historyComparison = nil
         historyPath = path
         historySearch = nil
         compareBaseID = nil

@@ -14,11 +14,9 @@ struct PullStart {
 extension FolmiModel {
     static let fetchInterval: Duration = .seconds(120)
 
-    /// Fetches after startup and then every `fetchInterval` while this project stays open. Quiet: a failure is kept for
-    /// the pull sheet, never shown as an alert.
+    /// Check the open project without interrupting the user or changing their working files.
     func startBackgroundFetch() {
         fetchTask?.cancel()
-        lastFetch = nil; fetchProblem = nil
         guard autoRefresh, let root = repositoryURL else { return }
         fetchTask = Task(priority: .utility) { [weak self] in
             try? await Task.sleep(for: .seconds(3))
@@ -29,23 +27,48 @@ extension FolmiModel {
         }
     }
 
-    /// One fetch for `root`; skipped without a remote or while another fetch runs. The status refresh that follows
-    /// updates ↑ / ↓.
-    func fetchNow(root: URL) async {
-        guard !fetching, repositoryURL == root, snapshot?.remotes.isEmpty == false else { return }
-        fetching = true
-        defer { fetching = false }
+    func checkRemote() {
+        guard !busy, let root = repositoryURL else { return }
+        Task { await fetchNow(root: root) }
+    }
+
+    /// A manual check, a pull preview and the timer all wait for the same fetch of this repository.
+    @discardableResult
+    func fetchNow(root: URL) async -> Bool {
+        guard repositoryURL == root, !gitStartupState.blocksGit, snapshot?.remotes.isEmpty == false else { return false }
+        if let job = fetchJobs[root] { return await job.value }
         let environment = commandEnvironment
-        let result = await Task.detached(priority: .utility) { () -> String? in
-            do { _ = try GitRepository.fetch(root: root, environment: environment); return nil }
-            catch { return error.localizedDescription }
-        }.value
-        guard repositoryURL == root else { return }
-        lastFetch = Date(); fetchProblem = result
-        refreshInBackground()
-        // Other projects' ahead / behind come from their tracking branches too: re-read them for the menu bar.
-        if !gitStartupState.blocksGit { board.refresh(projects: projects) }
-        if result == nil { await checkReviewWatches(root: root) }
+        let job = Task { () -> Bool in
+            defer { fetchJobs[root] = nil }
+            do {
+                let changes = try await Task.detached(priority: .utility) {
+                    try GitRepository.fetchRemoteChanges(root: root, environment: environment)
+                }.value
+                guard repositoryURL == root, let repository else { return false }
+                guard let changes else { throw FolmiFailure(message: "这个项目还没有远端。") }
+                let checkedAt = Date()
+                let refreshed = await refreshFetchedStatus()
+                guard self.repository === repository else { return false }
+                guard refreshed else { throw FolmiFailure(message: "已取回远端，但没能读取本地分支状态。请重新检查。") }
+                remoteFetchChanges = changes
+                lastFetch = checkedAt
+                fetchProblem = nil
+                if showPull, !pullLoading { await readPullPlan(repository) }
+                if !gitStartupState.blocksGit { board.refresh(projects: projects) }
+                return true
+            } catch {
+                guard repositoryURL == root else { return false }
+                fetchProblem = error.localizedDescription
+                pullPlan = nil
+                // A fetch of multiple remotes may have updated some refs before failing.
+                refreshInBackground()
+                return false
+            }
+        }
+        fetchJobs[root] = job
+        let success = await job.value
+        if success { await checkReviewWatches(root: root) }
+        return success
     }
 
     /// A sheet by name, for `--present` screenshots.
@@ -64,23 +87,44 @@ extension FolmiModel {
 
     /// Opens the pull sheet: fetches first so the plan shows what the remote has right now.
     func preparePull() {
-        guard !busy, let repository, let root = repositoryURL, snapshot != nil else { return }
-        pullPlan = nil; pullProblem = nil; pullLoading = true
+        guard !busy, let repository, let root = repositoryURL, let snapshot else { return }
         showPull = true
+        guard !pullLoading else { return }
+        pullPlan = nil; pullProblem = nil; pullLoading = true
         Task {
-            await fetchNow(root: root)
-            do {
-                let plan = try await repository.pullPlan()
-                guard repositoryURL == root else { return }
-                pullPlan = plan
-                pullKind = plan.ahead > 0 ? .rebase : .fastForward
-            } catch { pullProblem = error.localizedDescription }
+            if !snapshot.remotes.isEmpty {
+                let success = await fetchNow(root: root)
+                guard self.repository === repository else { return }
+                guard success else {
+                    if fetchProblem == nil { pullProblem = "远端设置已变化，请重新检查。" }
+                    pullLoading = false
+                    return
+                }
+            }
+            await readPullPlan(repository)
+            guard self.repository === repository else { return }
             pullLoading = false
         }
     }
 
+    private func readPullPlan(_ repository: GitRepository) async {
+        do {
+            let plan = try await repository.pullPlan()
+            guard self.repository === repository else { return }
+            if pullPlan?.diverged != true || !plan.diverged {
+                pullKind = plan.diverged ? .rebase : .fastForward
+            }
+            pullPlan = plan
+            pullProblem = nil
+        } catch {
+            guard self.repository === repository else { return }
+            pullPlan = nil
+            pullProblem = error.localizedDescription
+        }
+    }
+
     var pullBlockedReason: String? { pullPlan?.blocked(pullKind) }
-    var canPull: Bool { !busy && !pullLoading && pullPlan != nil && pullBlockedReason == nil }
+    var canPull: Bool { !busy && !pullLoading && !fetching && pullPlan != nil && pullBlockedReason == nil }
 
     func runPull() {
         guard canPull, let repository, let plan = pullPlan else { return }
@@ -208,15 +252,17 @@ struct PullSheet: View {
                 Label(problem, systemImage: "exclamationmark.circle")
                     .themedFont(.caption, points: 10).foregroundStyle(ThemeColor(token: .modified))
                     .fixedSize(horizontal: false, vertical: true)
-            } else {
+            } else if model.pullLoading {
                 Text("正在从远端取回…").themedFont(.caption, points: 10).foregroundStyle(.secondary)
             }
 
             if let problem = model.fetchProblem {
-                Text("取回远端失败，下面显示的是上次取回的结果：\(problem)")
-                    .themedFont(.caption, points: 10).foregroundStyle(.secondary).lineLimit(3)
-            } else if let date = model.lastFetch {
-                Text("刚才从远端取回过（\(date.formatted(date: .omitted, time: .shortened))）。打开项目后每 2 分钟会自动取回一次，不会改你的文件。")
+                Label(problem, systemImage: "exclamationmark.circle")
+                    .themedFont(.caption, points: 10).foregroundStyle(ThemeColor(token: .modified))
+                    .lineLimit(3).help(problem).textSelection(.enabled)
+            }
+            if let date = model.lastFetch {
+                Text("上次成功检查远端于 \(date.formatted(date: .abbreviated, time: .shortened))。项目打开期间约每 2 分钟检查一次。")
                     .themedFont(.caption, points: 10).foregroundStyle(.secondary)
             }
 
@@ -244,7 +290,7 @@ struct PullSheet: View {
             Text("\(plan.branch)  ←  \(plan.upstream)").themedFont(.system(size: 13, weight: .medium, design: .monospaced), points: 13)
             Spacer()
             if plan.upToDate {
-                Text("已经是最新的").themedFont(.caption, points: 10).foregroundStyle(.secondary)
+                Text(plan.ahead == 0 ? "已经是最新的" : "没有待拉取的提交").themedFont(.caption, points: 10).foregroundStyle(.secondary)
             } else {
                 Text("↓\(plan.behind) 远端新提交").themedFont(.caption, points: 10).monospacedDigit()
             }

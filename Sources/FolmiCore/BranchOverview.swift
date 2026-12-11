@@ -32,6 +32,24 @@ public struct BranchOverview: Sendable, Equatable {
         }
     }
 
+    /// A history filter on the commits reachable from just one side of a branch and its configured upstream.
+    public struct Comparison: Hashable, Sendable {
+        public enum Side: Hashable, Sendable { case local, upstream }
+        public let localRef: String
+        public let side: Side
+
+        public init(localRef: String, side: Side) {
+            self.localRef = localRef
+            self.side = side
+        }
+
+        public func branches(in overview: BranchOverview) -> (local: Ref, upstream: Ref)? {
+            guard let local = overview.ref(localRef), local.kind == .local,
+                  let upstream = local.upstream.flatMap({ overview.ref($0) }) else { return nil }
+            return (local, upstream)
+        }
+    }
+
     public let refs: [Ref]
     /// The checked-out branch (full ref name); nil when HEAD is detached.
     public let current: String?

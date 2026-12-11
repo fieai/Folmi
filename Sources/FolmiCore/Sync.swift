@@ -1,24 +1,69 @@
 import Foundation
 
+public struct RemoteBranchChange: Identifiable, Equatable, Sendable {
+    public enum Kind: Equatable, Sendable { case added, updated, deleted }
+    public let remote: String
+    public let name: String
+    public let kind: Kind
+    public var id: String { remote + "/" + name }
+
+    public init(remote: String, name: String, kind: Kind) {
+        self.remote = remote
+        self.name = name
+        self.kind = kind
+    }
+}
+
 /// Bringing the remote's commits in. Fetching only moves remote-tracking refs and never touches the user's files;
 /// pulling is fast-forward by default, and rebase or merge (for a diverged branch) need a clean work tree so that
 /// aborting a conflict puts everything back exactly as it was.
 extension GitRepository {
+    private static let fetchAllArguments = ["--all", "--prune", "--quiet"]
+
     /// Fetches every remote or just a delivery target, without prompts or auto gc. Runs outside the actor so
     /// a slow network never holds up reading the status. Returns false when fetching all with no configured remote.
     public static func fetch(root: URL, environment: [String: String] = [:], timeout: TimeInterval = 90,
                              target: (remote: String, branch: String)? = nil) throws -> Bool {
         var env = environment
-        let probe = GitProcess(directory: root, environment: env)
         let arguments: [String]
         if let target {
             arguments = ["--quiet", "--no-tags", "--", target.remote,
                          "+refs/heads/\(target.branch):refs/remotes/\(target.remote)/\(target.branch)"]
             env["LC_ALL"] = "C"
         } else {
-            guard try !probe.run(["remote"]).text.isEmpty else { return false }
-            arguments = ["--all", "--prune", "--quiet"]
+            guard try !GitProcess(directory: root, environment: env).run(["remote"]).text.isEmpty else { return false }
+            arguments = fetchAllArguments
         }
+        try runFetch(root: root, environment: env, arguments: arguments, timeout: timeout)
+        return true
+    }
+
+    /// Compares the actual tracking refs on either side of this fetch, including pruned and rewritten branches.
+    public static func fetchRemoteChanges(root: URL, environment: [String: String]) throws -> [RemoteBranchChange]? {
+        let git = GitProcess(directory: root, environment: environment)
+        let remotes = try git.run(["remote"]).text.split(separator: "\n").map(String.init)
+        guard !remotes.isEmpty else { return nil }
+        func refs() throws -> [String: RemoteBranch] {
+            let output = try git.run(["for-each-ref", branchRefFormat, "refs/remotes/"]).text
+            return Dictionary(uniqueKeysWithValues: parseBranchRefs(output, remotes: remotes).remote.map { ($0.id, $0) })
+        }
+        let before = try refs()
+        try runFetch(root: root, environment: environment, arguments: fetchAllArguments, timeout: 90)
+        let after = try refs()
+        var changes: [RemoteBranchChange] = []
+        for branch in after.values where branch != before[branch.id] {
+            changes.append(RemoteBranchChange(remote: branch.remote, name: branch.name,
+                                              kind: before[branch.id] == nil ? .added : .updated))
+        }
+        for branch in before.values where after[branch.id] == nil {
+            changes.append(RemoteBranchChange(remote: branch.remote, name: branch.name, kind: .deleted))
+        }
+        return changes.sorted { $0.id < $1.id }
+    }
+
+    private static func runFetch(root: URL, environment: [String: String], arguments: [String], timeout: TimeInterval) throws {
+        var env = environment
+        let probe = GitProcess(directory: root, environment: env)
         // Batch mode makes ssh fail instead of asking for a passphrase; a configured ssh command is left alone.
         let configured = try probe.run(["config", "--get", "core.sshCommand"], allowFailure: true).text
         if env["GIT_SSH_COMMAND"] == nil, ProcessInfo.processInfo.environment["GIT_SSH_COMMAND"] == nil,
@@ -28,7 +73,6 @@ extension GitRepository {
         env["GIT_ASKPASS"] = "/usr/bin/false"; env["SSH_ASKPASS"] = "/usr/bin/false"
         _ = try GitProcess(directory: root, environment: env)
             .run(["-c", "gc.auto=0", "-c", "credential.interactive=never", "fetch"] + arguments, timeout: timeout)
-        return true
     }
 
     public enum PullKind: String, Sendable, CaseIterable { case fastForward, rebase, merge }

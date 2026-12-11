@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import XCTest
 import FolmiCore
 @testable import Folmi
@@ -136,6 +138,80 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(labels[2].help, "本地分支 draft，还没有推送到远端")
         XCTAssertEqual(labels[3].kind, .remote)
         XCTAssertEqual(labels[4].kind, .tag)
+    }
+
+    @MainActor
+    func testComparingANonCurrentBranchUsesItsUpstreamAndPagesIntoFileDiffs() async throws {
+        let demo = try await DemoRepository.create(remoteUpdates: true)
+        let parent = demo.root.deletingLastPathComponent()
+        cleanupURLs.append(parent)
+        func git(_ args: [String]) async throws -> String {
+            try await CommandRunner.git(args, at: demo.root, environment: demo.environment).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        _ = try await git(["fetch", "demo"])
+        let releaseCommit = try await git(["commit-tree", "main^{tree}", "-p", "feature/guide", "-m", "仅在发布分支"])
+        _ = try await git(["branch", "review/release", releaseCommit])
+        _ = try await git(["branch", "--set-upstream-to=demo/main", "review/release"])
+        let before = try await git(["status", "--short", "--branch"])
+        let model = FolmiModel(store: WorkspaceStore(url: parent.appendingPathComponent("settings.json")))
+        model.open(demo.root, environment: demo.environment, demo: true)
+        try await eventually { !model.busy && model.snapshot != nil }
+        model.showContent(.history)
+        try await eventually { model.commitFileDiff != nil }
+        let originalScope = model.historyScope
+        let ref = "refs/heads/review/release"
+        XCTAssertEqual(model.branchOverview.ref(ref)?.upstream, "refs/remotes/demo/main")
+        XCTAssertEqual(model.branchOverview.ref(ref)?.ahead, 1)
+        XCTAssertEqual(model.branchOverview.ref(ref)?.behind, 3)
+
+        model.setHistoryComparison(.init(localRef: ref, side: .upstream))
+        model.historyRequestedLimit = 1
+        try await eventually { !model.historyLoading && model.commitFileDiff?.file.path == "docs/team.md" }
+        XCTAssertEqual(model.history.map(\.subject), ["添加团队约定"])
+        XCTAssertTrue(model.historyHasMore)
+        await model.loadMoreHistory()
+        XCTAssertEqual(Set(model.history.map(\.subject)), ["添加团队约定", "合并 feature/guide", "添加更新记录"])
+        XCTAssertFalse(model.historyHasMore)
+        let changes = try XCTUnwrap(model.history.first { $0.subject == "添加更新记录" })
+        await model.selectCommit(changes.id, debounce: false)
+        XCTAssertEqual(model.commitFileDiff?.file.path, "docs/changes.md")
+
+        model.setHistoryComparison(.init(localRef: ref, side: .local))
+        try await eventually { !model.historyLoading && model.commitDetail?.id == releaseCommit }
+        XCTAssertEqual(model.history.map(\.subject), ["仅在发布分支"])
+        XCTAssertEqual(model.commitFileDiff?.file.path, "docs/changes.md")
+        model.setHistoryComparison(nil)
+        try await eventually { !model.historyLoading && model.history.contains { $0.subject == "建立演示基线" } }
+        XCTAssertEqual(model.historyScope, originalScope)
+        XCTAssertEqual(model.snapshot?.branch, "main")
+        let after = try await git(["status", "--short", "--branch"])
+        XCTAssertEqual(after, before)
+
+        model.setHistoryComparison(.init(localRef: ref, side: .local))
+        model.showFileHistory("docs/changes.md")
+        XCTAssertNil(model.historyComparison)
+        model.clearFileHistory()
+        try await eventually { !model.historyLoading && model.history.contains { $0.subject == "建立演示基线" } }
+    }
+
+    @MainActor
+    func testHistoryKeepsRemoteUpdateEntryAfterItsLastBranchIsPruned() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("Folmi-History-\(UUID().uuidString)")
+        cleanupURLs.append(directory)
+        let model = FolmiModel(store: WorkspaceStore(url: directory.appendingPathComponent("settings.json")))
+        model.remoteFetchChanges = [.init(remote: "archive", name: "release/old", kind: .deleted)]
+        let host = NSHostingView(rootView: HistoryBranchList(model: model))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 260),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false; window.contentView = host; window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        try await Task.sleep(for: .milliseconds(350))
+        let text = try ScreenText.read(host).replacingOccurrences(of: " ", with: "")
+        XCTAssertTrue(text.contains("archive") && text.contains("1个更新"), text)
+        model.remoteFetchChanges = []
+        try await Task.sleep(for: .milliseconds(200))
+        let cleared = try ScreenText.read(host)
+        XCTAssertFalse(cleared.contains("archive"), cleared)
     }
 
     @MainActor

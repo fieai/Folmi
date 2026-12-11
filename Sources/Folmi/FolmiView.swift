@@ -51,7 +51,12 @@ struct FolmiView: View {
                 } label: { Label("仓库", systemImage: "folder") }
                 .help("打开仓库或文件、新建演示仓库、重新读取状态")
             }
-            ToolbarItem(placement: .principal) { BranchMenu(model: model) }
+            ToolbarItem(placement: .principal) {
+                HStack(spacing: 6) {
+                    BranchMenu(model: model)
+                    RemoteToolbarButton(model: model)
+                }
+            }
             ToolbarItemGroup(placement: .primaryAction) {
                 Button(action: model.openProjectSearch) { Label("全文搜索", systemImage: "magnifyingglass") }
                     .help("搜索项目文本（⌘⇧F）；快速打开文件用 ⌘P").disabled(!model.hasSnapshot || model.busy)
@@ -176,7 +181,7 @@ struct FolmiView: View {
     }
 }
 
-/// The branch switcher; it is the only toolbar item that reads the Git status, so a refresh re-renders just this.
+/// Keeps branch and delivery changes local to the switcher.
 private struct BranchMenu: View {
     let model: FolmiModel
     var body: some View {
@@ -255,8 +260,7 @@ private struct BranchMenu: View {
                     Image(systemName: "arrow.triangle.branch")
                     (Text(snapshot.branch.isEmpty ? "尚无分支" : snapshot.branch)
                      + Text(unpushed > 0 ? "  ↑\(unpushed)" : "").foregroundColor(Color.theme(model.theme, \.modified))
-                     + Text(inReview > 0 ? "  评审中 \(inReview)" : "").foregroundColor(.secondary)
-                     + Text((snapshot.behind ?? 0) > 0 ? "  ↓\(snapshot.behind ?? 0)" : "").foregroundColor(.secondary))
+                     + Text(inReview > 0 ? "  评审中 \(inReview)" : "").foregroundColor(.secondary))
                         .monospacedDigit()
                         .lineLimit(1)
                 }

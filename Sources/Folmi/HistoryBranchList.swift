@@ -75,6 +75,7 @@ struct HistoryRefLabel: Hashable {
 
 struct RefBadge: View {
     let label: HistoryRefLabel
+    let compare: (BranchOverview.Comparison.Side) -> Void
     var body: some View {
         let color: Color = switch label.kind {
         case .detached: .accentColor
@@ -99,14 +100,82 @@ struct RefBadge: View {
                     .padding(.leading, 2)
                 Text(remote).themedFont(.caption2, points: 10).foregroundStyle(.secondary).lineLimit(1)
             }
-            if label.ahead > 0 { Text("↑\(label.ahead)").themedFont(.caption2.monospacedDigit().weight(.semibold), points: 10).fixedSize().layoutPriority(2) }
-            if label.behind > 0 { Text("↓\(label.behind)").themedFont(.caption2.monospacedDigit().weight(.semibold), points: 10).foregroundStyle(.orange).fixedSize().layoutPriority(2) }
+            if label.ahead > 0 || label.behind > 0 {
+                BranchDistanceButtons(branch: label.text, ahead: label.ahead, behind: label.behind, compare: compare)
+                    .layoutPriority(2)
+            }
         }
         .padding(.horizontal, 5).padding(.vertical, 1)
         .background(color.opacity(label.isCurrent ? 0.25 : 0.14), in: RoundedRectangle(cornerRadius: 4))
         .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(color.opacity(label.isCurrent ? 0.6 : 0), lineWidth: 1))
         .help(label.help)
         .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+private struct BranchDistanceButtons: View {
+    let branch: String
+    let ahead: Int
+    let behind: Int
+    let compare: (BranchOverview.Comparison.Side) -> Void
+
+    var body: some View {
+        HStack(spacing: 3) {
+            if ahead > 0 {
+                Button("↑\(ahead)") { compare(.local) }
+                    .accessibilityLabel("\(branch) 独有 \(ahead) 个提交")
+                    .help("查看 \(branch) 比上游多出的 \(ahead) 个提交")
+            }
+            if behind > 0 {
+                Button("↓\(behind)") { compare(.upstream) }
+                    .foregroundStyle(.orange)
+                    .accessibilityLabel("\(branch) 的上游独有 \(behind) 个提交")
+                    .help("查看上游比 \(branch) 多出的 \(behind) 个提交")
+            }
+        }
+        .buttonStyle(.plain)
+        .themedFont(.caption2.monospacedDigit().weight(.semibold), points: 10)
+        .fixedSize()
+    }
+}
+
+private struct RemoteChangesButton: View {
+    let remote: String
+    let changes: [RemoteBranchChange]
+    @State private var presented = false
+
+    var body: some View {
+        Button("\(changes.count) 个更新") { presented.toggle() }
+            .buttonStyle(.plain).foregroundStyle(.tint)
+            .themedFont(.caption2.monospacedDigit().weight(.medium), points: 10)
+            .fixedSize().padding(.trailing, 8)
+            .help("查看 \(remote) 最近一次取回的分支变化")
+            .accessibilityLabel("\(remote) 本次取回有 \(changes.count) 个分支更新")
+            .popover(isPresented: $presented) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("\(remote) 上次取回的分支变化").themedFont(.headline, points: 13)
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 6) {
+                            ForEach(changes) { change in
+                                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                    Text(changeTitle(change.kind)).foregroundStyle(.secondary)
+                                    Text(change.name).textSelection(.enabled)
+                                }
+                            }
+                        }
+                    }
+                    .frame(height: min(270, CGFloat(changes.count) * 28))
+                }
+                .themedFont(.callout, points: 12).padding(12).frame(width: 300, alignment: .leading)
+            }
+    }
+
+    private func changeTitle(_ kind: RemoteBranchChange.Kind) -> String {
+        switch kind {
+        case .added: "新增"
+        case .updated: "更新"
+        case .deleted: "已删除"
+        }
     }
 }
 
@@ -132,19 +201,22 @@ struct HistoryBranchList: View {
         let symbol: String
         let loose: [BranchOverview.Ref]
         let groups: [Group]
+        var remote: String?
         var count: Int { loose.count + groups.reduce(0) { $0 + $1.refs.count } }
     }
 
     private final class SectionsCache {
         var revision: UInt64?
         var query = ""
+        var changedRemotes: Set<String> = []
         var sections: [Section] = []
     }
 
     var body: some View {
         let overview = model.branchOverview
         let shown = model.shownHistoryRefs
-        let sections = sections(overview, revision: model.branchOverviewRevision)
+        let changes = Dictionary(grouping: model.remoteFetchChanges, by: \.remote)
+        let sections = sections(overview, revision: model.branchOverviewRevision, changes: changes)
         VStack(spacing: 0) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
@@ -160,7 +232,7 @@ struct HistoryBranchList: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(sections) { section in
-                        sectionView(section, shown: shown, overview: overview)
+                        sectionView(section, shown: shown, overview: overview, changes: section.remote.flatMap { changes[$0] } ?? [])
                     }
                 }
                 .padding(.vertical, 4)
@@ -169,10 +241,16 @@ struct HistoryBranchList: View {
         .accessibilityIdentifier("history-branch-list")
     }
 
-    @ViewBuilder private func sectionView(_ section: Section, shown: Set<String>, overview: BranchOverview) -> some View {
+    @ViewBuilder private func sectionView(_ section: Section, shown: Set<String>, overview: BranchOverview,
+                                          changes: [RemoteBranchChange]) -> some View {
         let searching = !query.isEmpty
         let open = searching || isOpen(section.id, defaultOpen: section.id != "tags")
-        header(section.title, symbol: section.symbol, count: section.count, open: open, id: section.id, indent: 0)
+        HStack(spacing: 0) {
+            header(section.title, symbol: section.symbol, count: section.count, open: open, id: section.id, indent: 0)
+            if let remote = section.remote, !changes.isEmpty {
+                RemoteChangesButton(remote: remote, changes: changes)
+            }
+        }
         if open {
             ForEach(section.loose) { ref in row(ref, title: ref.branch, indent: 1, shown: shown, overview: overview) }
             ForEach(section.groups) { group in
@@ -221,38 +299,39 @@ struct HistoryBranchList: View {
                 .toggleStyle(.checkbox).controlSize(.small).labelsHidden()
                 .help(inGraph ? "从提交图里去掉这个分支" : "在提交图里显示这个分支")
                 .accessibilityLabel(inGraph ? "在图中隐藏 \(ref.name)" : "在图中显示 \(ref.name)")
-            Text(query.isEmpty ? title : ref.branch)
-                .themedFont(.system(size: 12, weight: isCurrent ? .semibold : .regular), points: 12)
-                .foregroundStyle(inGraph ? .primary : .secondary)
-                .lineLimit(1).truncationMode(.middle)
-            if isCurrent {
-                Text("当前").themedFont(.caption2.weight(.semibold), points: 9).foregroundStyle(Color.accentColor)
-                    .padding(.horizontal, 4).background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 3))
+            Button { model.revealHistoryRef(ref.ref) } label: {
+                HStack(spacing: 6) {
+                    Text(query.isEmpty ? title : ref.branch)
+                        .themedFont(.system(size: 12, weight: isCurrent ? .semibold : .regular), points: 12)
+                        .foregroundStyle(inGraph ? .primary : .secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                    if isCurrent {
+                        Text("当前").themedFont(.caption2.weight(.semibold), points: 9).foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 4).background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 3))
+                    }
+                    Spacer(minLength: 4)
+                }
+                .frame(maxHeight: .infinity).contentShape(Rectangle())
             }
-            Spacer(minLength: 4)
+            .buttonStyle(.plain)
+            .help(help(ref, upstream: upstream))
             if ref.kind == .local { distance(ref, upstream: upstream) }
         }
         .padding(.leading, 8 + CGFloat(indent) * 14).padding(.trailing, 10).frame(height: 24)
         .background(ThemeColor(token: .selectedFill, opacity: selected ? 1 : 0))
         .contentShape(Rectangle())
-        .onTapGesture { model.revealHistoryRef(ref.ref) }
-        .help(help(ref, upstream: upstream))
         .contextMenu { menu(ref, isCurrent: isCurrent, inGraph: inGraph) }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction { model.revealHistoryRef(ref.ref) }
+        .accessibilityElement(children: .contain)
     }
 
     @ViewBuilder private func distance(_ ref: BranchOverview.Ref, upstream: BranchOverview.Ref?) -> some View {
         if upstream == nil {
             Image(systemName: ref.upstreamGone ? "icloud.slash" : "icloud.and.arrow.up")
                 .font(.system(size: 9)).foregroundStyle(.tertiary)
-        } else {
-            HStack(spacing: 3) {
-                if let ahead = ref.ahead, ahead > 0 { Text("↑\(ahead)") }
-                if let behind = ref.behind, behind > 0 { Text("↓\(behind)").foregroundStyle(.orange) }
+        } else if (ref.ahead ?? 0) > 0 || (ref.behind ?? 0) > 0 {
+            BranchDistanceButtons(branch: ref.name, ahead: ref.ahead ?? 0, behind: ref.behind ?? 0) { side in
+                model.setHistoryComparison(.init(localRef: ref.ref, side: side))
             }
-            .themedFont(.caption2.monospacedDigit().weight(.semibold), points: 10).foregroundStyle(.secondary)
         }
     }
 
@@ -284,9 +363,17 @@ struct HistoryBranchList: View {
         }
     }
 
-    private func sections(_ overview: BranchOverview, revision: UInt64) -> [Section] {
-        if sectionsCache.revision == revision, sectionsCache.query == query { return sectionsCache.sections }
+    private func sections(_ overview: BranchOverview, revision: UInt64, changes: [String: [RemoteBranchChange]]) -> [Section] {
         let words = query.split(whereSeparator: \.isWhitespace).map(String.init)
+        let changedRemotes = Set(changes.keys.filter { remote in
+            words.isEmpty || changes[remote, default: []].contains { change in
+                let name = remote + "/" + change.name
+                return words.allSatisfy { name.localizedCaseInsensitiveContains($0) }
+            }
+        })
+        if sectionsCache.revision == revision, sectionsCache.query == query, sectionsCache.changedRemotes == changedRemotes {
+            return sectionsCache.sections
+        }
         var locals: [BranchOverview.Ref] = []
         var remotes: [String: [BranchOverview.Ref]] = [:]
         var tags: [BranchOverview.Ref] = []
@@ -305,14 +392,18 @@ struct HistoryBranchList: View {
             return a.branch.localizedStandardCompare(b.branch) == .orderedAscending
         }
         if !locals.isEmpty { result.append(section("local", "本地分支", "laptopcomputer", locals, current: overview.current)) }
-        for remote in remotes.keys.sorted() {
+        // A fetch may delete this remote's last branch. Keep its update list visible for this check.
+        for remote in Set(remotes.keys).union(changedRemotes).sorted() {
             let branches = remotes[remote, default: []].sorted { $0.branch.localizedStandardCompare($1.branch) == .orderedAscending }
-            result.append(section("remote:" + remote, "远端 " + remote, "cloud", branches, current: nil))
+            var group = section("remote:" + remote, "远端 " + remote, "cloud", branches, current: nil)
+            group.remote = remote
+            result.append(group)
         }
         tags.sort { $0.date > $1.date }
         if !tags.isEmpty { result.append(Section(id: "tags", title: "标签", symbol: "tag", loose: tags, groups: [])) }
         sectionsCache.revision = revision
         sectionsCache.query = query
+        sectionsCache.changedRemotes = changedRemotes
         sectionsCache.sections = result
         return result
     }

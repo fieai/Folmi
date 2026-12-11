@@ -18,11 +18,12 @@ extension FolmiModel {
         do {
             let requestedLimit = historyRequestedLimit
             let path = historyPath, scope = historyScope, search = historySearch
+            let comparison = historyComparison
             let hasHead: Bool? = snapshot?.head == nil ? nil : true
             let needsOverview: Bool
             switch scope {
             case .focus, .refs: needsOverview = path == nil
-            case .currentBranch, .allBranches: needsOverview = false
+            case .currentBranch, .allBranches: needsOverview = comparison != nil && path == nil
             }
             let loadedAndOverview: ([CommitNode], BranchOverview)
             var offset = appending ? history.count : 0
@@ -31,7 +32,7 @@ extension FolmiModel {
                 if overview != branchOverview { offset = 0 }
                 let loaded = try await repository.history(limit: requestedLimit - offset + 1 + (offset > 0 ? 1 : 0),
                                                           path: path, scope: scope, search: search, skip: max(0, offset - 1),
-                                                          overview: overview, hasHead: hasHead, report: probe?.reporter)
+                                                          overview: overview, comparison: comparison, hasHead: hasHead, report: probe?.reporter)
                 loadedAndOverview = (loaded, overview)
             } else {
                 async let readOverview = historyOverview(repository, trace: trace)
@@ -46,7 +47,7 @@ extension FolmiModel {
                 if loaded.first?.id != history.last?.id || overview != branchOverview {
                     offset = 0
                     loaded = try await repository.history(limit: requestedLimit + 1, path: path, scope: scope, search: search,
-                                                          overview: overview, hasHead: hasHead, report: probe?.reporter)
+                                                          overview: overview, comparison: comparison, hasHead: hasHead, report: probe?.reporter)
                 } else {
                     loaded.removeFirst()
                 }
@@ -61,14 +62,15 @@ extension FolmiModel {
             let (layout, rows, lanes, fields, graphTime, indexTime) = await Task.detached(priority: .userInitiated) {
                 let start = ContinuousClock.now
                 var layout = seed
-                let rows = path != nil || search != nil ? [] : layout.append(page)
+                let rows = path != nil || search != nil || comparison != nil ? [] : layout.append(page)
                 let rowIndex = Dictionary(uniqueKeysWithValues: zip(page.map(\.id), rows))
                 let lanes = rows.lazy.map(\.width).max() ?? 1
                 let indexed = ContinuousClock.now
                 let fields = page.map(HistoryFilter.Fields.init)
                 return (layout, rowIndex, lanes, fields, indexed - start, ContinuousClock.now - indexed)
             }.value
-            guard historyRequest == request, repositoryURL == root, historyPath == path, historyScope == scope, historySearch == search else { return }
+            guard historyRequest == request, repositoryURL == root, historyPath == path, historyScope == scope,
+                  historySearch == search, historyComparison == comparison else { return }
             PerfLog.uiPhase(trace, "graphLayout", elapsed: graphTime)
             PerfLog.uiPhase(trace, "searchIndex", elapsed: indexTime)
             PerfLog.uiPublished(trace)
@@ -122,6 +124,19 @@ extension FolmiModel {
     }
 
     var historyMode: HistoryBranchMode { HistoryBranchMode(historyScope) }
+
+    /// The comparison temporarily takes over the list. Returning brings back the user's saved branch selection.
+    func setHistoryComparison(_ comparison: BranchOverview.Comparison?) {
+        guard comparison != historyComparison else { return }
+        historyRequest = UUID(); commitRequest = UUID()
+        historyComparison = comparison
+        if comparison != nil { historyPath = nil }
+        historySearch = nil; compareBaseID = nil
+        history = []; historyFilterFields = []; historyRevision &+= 1
+        historyHasMore = false; historyLoading = true; historyRequestedLimit = Self.historyLimit
+        selectedCommitID = nil; commitDetail = nil; selectedCommitFile = nil; commitFileDiff = nil
+        Task { await loadHistory() }
+    }
 
     /// 自选 starts from the branches picked last time, or from what is on screen now.
     func setHistoryMode(_ mode: HistoryBranchMode) {

@@ -271,7 +271,7 @@ public actor GitRepository {
                                       operation: try operationInProgress(git), stashCount: previous.stashCount, remoteBranches: previous.remoteBranches)
         }
         var jobs: [(arguments: [String], allowFailure: Bool)] = [
-            (["for-each-ref", "--format=%(refname)%09%(symref)%09%(objectname)", "refs/heads/", "refs/remotes/"], false),
+            (["for-each-ref", Self.branchRefFormat, "refs/heads/", "refs/remotes/"], false),
             (["remote"], false),
             (Self.stashListArguments, true)
         ]
@@ -283,20 +283,7 @@ public actor GitRepository {
         let outputs = try await Self.performRead({ try Self.runSideBySide($0, refJobs) }, with: git)
         let remotes = outputs[1].components(separatedBy: .newlines).filter { !$0.isEmpty }
         let stashCount = Self.parseStashList(outputs[2]).count
-        let remoteNames = remotes.sorted { $0.count > $1.count }
-        var branches: [String] = [], remoteBranches: [RemoteBranch] = []
-        for row in outputs[0].split(separator: "\n") {
-            let fields = row.split(separator: "\t", omittingEmptySubsequences: false)
-            guard fields.count == 3 else { continue }
-            let ref = fields[0]
-            if ref.hasPrefix("refs/heads/") {
-                branches.append(String(ref.dropFirst(11)))
-            } else if ref.hasPrefix("refs/remotes/"), fields[1].isEmpty {
-                let short = ref.dropFirst(13)
-                guard let remote = remoteNames.first(where: { short.hasPrefix($0 + "/") }) else { continue }
-                remoteBranches.append(RemoteBranch(name: String(short.dropFirst(remote.count + 1)), remote: remote, object: String(fields[2])))
-            }
-        }
+        let (branches, remoteBranches) = Self.parseBranchRefs(outputs[0], remotes: remotes)
         var commits: [CommitSummary] = []
         if current.head != nil {
             let log = outputs[3].components(separatedBy: "\0")
@@ -313,6 +300,26 @@ public actor GitRepository {
         return RepositorySnapshot(root: git.directory, branch: current.branch, head: current.head, files: current.files, commits: commits, branches: branches, remotes: remotes, fingerprint: current.fingerprint,
                                   upstream: current.upstream, ahead: current.ahead, behind: current.behind, unpushed: unpushed,
                                   operation: try operationInProgress(git), stashCount: stashCount, remoteBranches: remoteBranches)
+    }
+
+    static let branchRefFormat = "--format=%(refname)%09%(symref)%09%(objectname)"
+
+    static func parseBranchRefs(_ output: String, remotes: [String]) -> (local: [String], remote: [RemoteBranch]) {
+        let remoteNames = remotes.sorted { $0.count > $1.count }
+        var local: [String] = [], tracking: [RemoteBranch] = []
+        for row in output.split(separator: "\n") {
+            let fields = row.split(separator: "\t", omittingEmptySubsequences: false)
+            guard fields.count == 3 else { continue }
+            let ref = fields[0]
+            if ref.hasPrefix("refs/heads/") {
+                local.append(String(ref.dropFirst(11)))
+            } else if ref.hasPrefix("refs/remotes/"), fields[1].isEmpty {
+                let short = ref.dropFirst(13)
+                guard let remote = remoteNames.first(where: { short.hasPrefix($0 + "/") }) else { continue }
+                tracking.append(RemoteBranch(name: String(short.dropFirst(remote.count + 1)), remote: remote, object: String(fields[2])))
+            }
+        }
+        return (local, tracking)
     }
 
     /// A commit published to another remote branch still counts as ahead of its upstream for pulling.
@@ -790,9 +797,11 @@ public actor GitRepository {
     }
 
     /// Commits reachable from the scope's refs (all: HEAD, local and remote branches and tags), newest first with
-    /// children before parents. With `path`, only the current branch's commits that changed that file, following renames.
+    /// children before parents. A path follows that file's renames on the current branch. A branch comparison
+    /// shows only commits exclusive to the selected side, independent of the graph's normal scope.
     public func history(limit: Int = 500, path: String? = nil, scope: HistoryScope = .allBranches, search: String? = nil,
-                        skip: Int = 0, overview: BranchOverview? = nil, hasHead knownHead: Bool? = nil,
+                        skip: Int = 0, overview: BranchOverview? = nil, comparison: BranchOverview.Comparison? = nil,
+                        hasHead knownHead: Bool? = nil,
                         report: ReadStageReporter? = nil) async throws -> [CommitNode] {
         try await read { git in
             let hasHead = try knownHead ?? (self.refObject("HEAD", git: git) != nil)
@@ -804,17 +813,25 @@ public actor GitRepository {
                 let output = try Self.timeRead(.git, report: report) { try git.run(args + ["--follow", "HEAD", "--", path]) }
                 return Self.timeRead(.parse, report: report) { CommitNode.parse(output.stdout) }
             }
-            var revisions: [String] = []
-            switch scope {
-            case .allBranches:
-                revisions = (hasHead ? ["HEAD"] : []) + ["--branches", "--remotes", "--tags"]
-            case .currentBranch:
-                if hasHead { revisions = ["HEAD"] }
-            case .focus:
-                revisions = (hasHead ? ["HEAD"] : []) + (try (overview ?? self.readBranchOverview(git: git)).focus)
-            case .refs(let names):
-                let known = Set(try (overview ?? self.readBranchOverview(git: git)).refs.map(\.ref))
-                revisions = names.filter(known.contains)
+            let revisions: [String]
+            if let comparison {
+                let snapshot = try overview ?? self.readBranchOverview(git: git)
+                guard let pair = comparison.branches(in: snapshot) else { return [] }
+                // Use the same tips the displayed ahead/behind counts came from, even if another fetch is finishing.
+                let local = pair.local.commit, upstream = pair.upstream.commit
+                revisions = [comparison.side == .upstream ? local + ".." + upstream : upstream + ".." + local]
+            } else {
+                switch scope {
+                case .allBranches:
+                    revisions = (hasHead ? ["HEAD"] : []) + ["--branches", "--remotes", "--tags"]
+                case .currentBranch:
+                    revisions = hasHead ? ["HEAD"] : []
+                case .focus:
+                    revisions = (hasHead ? ["HEAD"] : []) + (try (overview ?? self.readBranchOverview(git: git)).focus)
+                case .refs(let names):
+                    let known = Set(try (overview ?? self.readBranchOverview(git: git)).refs.map(\.ref))
+                    revisions = names.filter(known.contains)
+                }
             }
             guard !revisions.isEmpty else { return [] }
             let output = try Self.timeRead(.git, report: report) { try git.run(args + ["--date-order"] + revisions + ["--"]) }

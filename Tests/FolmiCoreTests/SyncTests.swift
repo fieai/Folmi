@@ -49,6 +49,26 @@ private final class SyncFixture {
 }
 
 final class SyncTests: XCTestCase {
+    func testFetchReportsAddedUpdatedAndPrunedTrackingBranches() throws {
+        let f = try SyncFixture()
+        try f.other(["push", "origin", "HEAD:refs/heads/topic/old"])
+        try f.fetch()
+        try f.git(["remote", "set-head", "origin", "main"])
+        let head = try f.head()
+        try f.remoteCommit("remote.txt", "incoming\n", "Incoming")
+        try f.other(["push", "origin", "HEAD:refs/heads/topic/new", ":refs/heads/topic/old"])
+
+        let changes = try GitRepository.fetchRemoteChanges(root: f.directory, environment: f.environment)
+        XCTAssertEqual(changes, [
+            RemoteBranchChange(remote: "origin", name: "main", kind: .updated),
+            RemoteBranchChange(remote: "origin", name: "topic/new", kind: .added),
+            RemoteBranchChange(remote: "origin", name: "topic/old", kind: .deleted)
+        ])
+        XCTAssertEqual(try f.head(), head)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: f.directory.appendingPathComponent("remote.txt").path))
+        XCTAssertEqual(try GitRepository.fetchRemoteChanges(root: f.directory, environment: f.environment), [])
+    }
+
     func testBranchOverviewAndFocusedHistory() async throws {
         let f = try SyncFixture()
         let initial = try f.head()
