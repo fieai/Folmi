@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Fills the website from CHANGELOG.md: the 更新记录 section and the version over the download button.
 
-  python3 scripts/site-changelog.py [--site site] [--check]
+  python3 scripts/site-changelog.py --site <staged-site> [--check]
+  python3 scripts/site-changelog.py --check-version
 
 Each `## <version> — <date>` becomes one entry (the newest released one open and marked 最新), `## 未发布` one
 marked 开发中. The download area shows the newest released version, so it matches the package the deploy links to.
@@ -109,13 +110,18 @@ def fill(page, changelog, version):
     return page
 
 
-def update(site, check=False):
-    """Writes the page from CHANGELOG.md; returns whether it changed. With check, raises instead of writing."""
+def release_entries():
     entries = parse((ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
     latest = next((e for e in entries if e["version"]), None)
     version_file = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
     if latest and latest["version"] != version_file:
         raise ValueError("CHANGELOG 最新的已发布版本是 %s，VERSION 是 %s：发布新版时两处要一起改" % (latest["version"], version_file))
+    return entries
+
+
+def update(site, check=False):
+    """Writes the page from CHANGELOG.md; returns whether it changed. With check, raises instead of writing."""
+    entries = release_entries()
     index = Path(site) / "index.html"
     page = index.read_text(encoding="utf-8")
     updated = fill(page, *render(entries))
@@ -129,10 +135,17 @@ def update(site, check=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--site", type=Path, default=ROOT / "site")
+    parser.add_argument("--site", type=Path)
+    parser.add_argument("--check-version", action="store_true")
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
+    if args.check_version == (args.site is not None) or (args.check and args.site is None):
+        parser.error("请指定 --site 或 --check-version")
     try:
-        print("已更新官网的更新记录" if update(args.site, args.check) else "官网的更新记录已是最新")
+        if args.check_version:
+            release_entries()
+            print("VERSION 与 CHANGELOG 一致")
+        else:
+            print("已更新官网的更新记录" if update(args.site, args.check) else "官网的更新记录已是最新")
     except ValueError as error:
         sys.exit("错误：" + str(error))

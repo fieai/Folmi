@@ -2,8 +2,7 @@
 """Version and CHANGELOG for a release.
 
   python3 scripts/bump.py minor|patch|major|X.Y.Z [--dry-run]
-      VERSION goes up, CHANGELOG's 「## 未发布」 becomes 「## X.Y.Z — today」, the website's 更新记录 is refreshed,
-      then one commit 「Folmi X.Y.Z」 and an annotated tag vX.Y.Z carrying that version's notes.
+      VERSION goes up, CHANGELOG's 「## 未发布」 becomes 「## X.Y.Z — today」, then one commit 「Folmi X.Y.Z」 and an annotated tag vX.Y.Z carrying that version's notes.
   python3 scripts/bump.py draft
       Writes a 「## 未发布」 draft from the commit subjects since the last tag, to be reworded before releasing.
   python3 scripts/bump.py notes X.Y.Z
@@ -13,7 +12,6 @@ A release needs a clean work tree on main and a 「## 未发布」 with at least
 person, not made up from commit messages.
 """
 import datetime
-import importlib.util
 from pathlib import Path
 import re
 import subprocess
@@ -111,11 +109,7 @@ def release(how, dry_run):
         return
     VERSION.write_text(version + "\n", encoding="utf-8")
     CHANGELOG.write_text(updated, encoding="utf-8")
-    spec = importlib.util.spec_from_file_location("site_changelog", ROOT / "scripts" / "site-changelog.py")
-    site = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(site)
-    site.update(ROOT / "site")
-    git("add", "VERSION", "CHANGELOG.md", "site/index.html")
+    git("add", "VERSION", "CHANGELOG.md")
     git("commit", "-q", "-m", "Folmi " + version)
     git("tag", "-a", "--cleanup=verbatim", "v" + version, "-m", "Folmi %s\n\n%s" % (version, body))
     print("已提交「Folmi %s」并打上 tag v%s（还没推送）" % (version, version))

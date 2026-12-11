@@ -9,7 +9,7 @@ Folmi 是一个原生 macOS 应用（SwiftUI + AppKit，macOS 14+，Apple Silico
 - `Sources/FolmiHook/`：`folmi-hook`，Claude Code / Codex 的钩子程序和 MCP 入口。
 - `Sources/FolmiPTY/`（加上 C 写的 `FolmiPTYSpawn`）：`folmi-pty`，后台终端服务，Folmi 退出、升级后终端继续运行，再打开时接回。
 - `Sources/FolmiCLI/`：`folmi` 终端命令。`Sources/FolmiFinderExtension/`：Finder 右键菜单。
-- `Tests/FolmiCoreTests`、`Tests/FolmiTests`；`scripts/` 是构建、测试、发版脚本；`site/` 是官网；`docs/direction.md` 是产品方向。
+- `Tests/FolmiCoreTests`、`Tests/FolmiTests`；`scripts/` 是构建、测试、发版脚本；`site/` 保留迁移快照及 README 素材；`docs/direction.md` 是产品方向。
 
 ## 构建和测试
 
@@ -54,8 +54,8 @@ swift build                          # debug 构建
 ## 发版和 CHANGELOG
 
 - 用户能感知到的改动，都写进 `CHANGELOG.md` 最上面的「## 未发布」（分「新增」「改进」「修复」）。官网的更新记录和版本号由它生成。
-- 改了 CHANGELOG 就运行 `python3 scripts/site-changelog.py`，重新生成 `site/index.html` 里 `<!-- changelog:start -->` 和 `<!-- version:start -->` 之间的内容；不要手改这两段，CI 会检查。
-- 发版：`./scripts/ship.sh minor|patch|major|X.Y.Z`，依次检查、测试、bump（VERSION、CHANGELOG、tag）、打包签名 DMG、发布官网、推送、建 GitHub Release。`--dry-run` 先看每一步。不要手改 `VERSION`。
+- 官网发布时从 CHANGELOG 生成更新记录和下载版本，CI 用 `python3 scripts/site-changelog.py --check-version` 检查版本一致。官网源码与部署说明在 [ZCTD](https://github.com/zctd-tech/zctd/tree/main/sites/folmi)。
+- 发版：`./scripts/ship.sh minor|patch|major|X.Y.Z`，依次检查、测试、bump（VERSION、CHANGELOG、tag）、打包签名 DMG、发布安装包及 ZCTD 官网、推送、建 GitHub Release。`--dry-run` 先看每一步。不要手改 `VERSION`。
 - 打包签名和部署脚本（`deploy.sh`、`deploy-site.py`、`deploy-dmg.py`、`beta.sh`、`release.sh` 等）在 `.gitignore` 里，只在发版的机器上，不进仓库。
 - 提交说明用中文，第一行概括这次改了什么。不提交 `dist/`、`.claude/`。
 

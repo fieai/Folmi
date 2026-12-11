@@ -1,5 +1,5 @@
 #!/bin/zsh
-# One command for a release: check, test, bump (VERSION, CHANGELOG, website 更新记录, commit, tag), build, sign and
+# One command for a release: check, test, bump (VERSION, CHANGELOG, commit, tag), build, sign and
 # notarize the DMG and publish it with the website (deploy.sh), push, then the GitHub Release with the DMG attached.
 set -euo pipefail
 app_root="${0:A:h:h}"
@@ -13,7 +13,7 @@ usage() {
 一条命令发版：
   1 check    在 main 上、工作区干净、不落后 origin、工具齐全
   2 test     scripts/test.sh 全部测试
-  3 bump     VERSION 加一，CHANGELOG「未发布」改成这一版，刷新官网更新记录，提交并打 tag
+  3 bump     VERSION 加一，CHANGELOG「未发布」改成这一版，提交并打 tag
   4 deploy   deploy.sh：打包、签名、公证 DMG，上传，发布官网
   5 push     推送 main 和 tag
   6 release  GitHub Release（正式版），附 DMG 和 SHA256
@@ -62,7 +62,7 @@ if runs check; then
   git fetch --quiet origin main
   (( $(git rev-list --count HEAD..origin/main) == 0 )) || must 'origin/main 有本地没有的提交，先拉取'
   gh auth status >/dev/null 2>&1 || must 'gh 没有登录：gh auth login'
-  python3 scripts/site-changelog.py --check >/dev/null || must '官网的更新记录和 CHANGELOG 不一致'
+  python3 scripts/site-changelog.py --check-version >/dev/null || must 'VERSION 和 CHANGELOG 的最新版本不一致'
   python3 scripts/bump.py "$how" --dry-run
 fi
 if runs test && (( ! skip_tests )); then
@@ -85,7 +85,8 @@ fi
 
 if runs deploy; then
   step "打包并发布 $tag（DMG 和官网）"
-  if (( dry_run )); then print -- 'scripts/deploy.sh'; else ./scripts/deploy.sh; fi
+  deploy_args=(--public-url https://folmi.zctd.tech)
+  if (( dry_run )); then print -- "scripts/deploy.sh ${deploy_args[*]}"; else ./scripts/deploy.sh "${deploy_args[@]}"; fi
 fi
 if runs push; then
   step '推送'

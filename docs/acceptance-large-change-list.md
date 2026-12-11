@@ -71,7 +71,7 @@
 
 - `CHANGELOG.md` 的「## 未发布」里已经有一条修复说明，在「改进」下加一条，例如：
   `改动超过 500 个文件时，「改动」列表按文件夹展示并默认收起，打开和切换大项目不再变慢。`
-- 改完运行 `python3 scripts/site-changelog.py`，不要手改 `site/index.html`。
+- 发版时从这里生成 [Folmi 官网](https://folmi.zctd.tech/)的更新记录。
 
 ## 不做的事
 
