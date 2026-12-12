@@ -1,17 +1,20 @@
 import FolmiCore
 import SwiftUI
 
-/// A history comparison keeps both object IDs fixed while its file diffs load.
+/// Local comparisons get a fresh sequence when the index or a file on disk changes.
 struct HistoryDiffScope: Hashable, Sendable {
     let commit: String
     let base: String?
+    let local: CommitDetail.LocalComparison?
 
-    init(commit: String, base: String?) {
+    init(commit: String, base: String?, local: CommitDetail.LocalComparison? = nil) {
         self.commit = commit
         self.base = base == commit ? nil : base
+        self.local = local
     }
 
     func diff(_ file: CommitFileChange, in repository: GitRepository) async throws -> FileDiff {
+        if let local { return try await repository.compareDiff(base: commit, local: local, file: file) }
         if let base { return try await repository.compareDiff(base: base, target: commit, file: file) }
         return try await repository.commitDiff(commit, file: file)
     }

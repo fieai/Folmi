@@ -141,7 +141,12 @@ extension FolmiModel {
                 return Set(check.stagedHunks.filter { paths.contains($0.path) }.flatMap(\.keys))
             }
         }
-        guard let repository, let patch = try? await repository.stagedReviewPatch(paths: paths) else { return [] }
+        return await readStagedLineKeys(paths: paths) ?? []
+    }
+
+    /// A failed read must not be mistaken for an empty index when accepting an editor change.
+    func readStagedLineKeys(paths: [String]) async -> Set<String>? {
+        guard let repository, let patch = try? await repository.stagedReviewPatch(paths: paths) else { return nil }
         return await Task.detached { Set(ReviewProgress.stagedHunks(patch: patch).flatMap(\.keys)) }.value
     }
 
@@ -149,11 +154,12 @@ extension FolmiModel {
     /// counts as seen, so only what went in some other way (an agent's or the terminal's `git add`, a merge) shows
     /// as 没验收. The keys ride on the undo entry the staging just pushed, so ⌘Z takes the mark back with it.
     func markStaged(_ keys: Set<String>) {
-        guard !keys.isEmpty else { return }
+        let added = keys.subtracting(reviewLedger.keys)
+        guard !added.isEmpty else { return }
         var ledger = reviewLedger
-        keys.forEach { ledger.insert($0) }
+        added.forEach { ledger.insert($0) }
         if ledger != reviewLedger { reviewLedger = ledger; scheduleSave() }
-        if let last = undoStacks[projectKey]?.indices.last { undoStacks[projectKey]![last].seenKeys.formUnion(keys) }
+        if let last = undoStacks[projectKey]?.indices.last { undoStacks[projectKey]![last].seenKeys.formUnion(added) }
     }
 
     func loadReviewLedger() {

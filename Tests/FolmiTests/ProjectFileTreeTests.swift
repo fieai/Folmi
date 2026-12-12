@@ -122,6 +122,18 @@ final class ProjectFileTreeTests: XCTestCase {
         XCTAssertEqual(ProjectFileTree.filtered(roots, query: " \n "), roots)
     }
 
+    @MainActor
+    func testArrowPreviewFollowsVisibleFilesAndSkipsFolders() throws {
+        for path in ["a/one.txt", "b/two.txt", "end.txt"] { try write(path) }
+        let roots = try ProjectFileTree.scan(root: temporaryRoot).roots
+        let visible = flatten(roots)
+        XCTAssertEqual(ProjectFileTreeView.adjacentFile(in: visible, from: nil, forward: true), "a/one.txt")
+        XCTAssertEqual(ProjectFileTreeView.adjacentFile(in: visible, from: "a/one.txt", forward: true), "b/two.txt")
+        XCTAssertEqual(ProjectFileTreeView.adjacentFile(in: visible, from: "b", forward: false), "a/one.txt")
+        XCTAssertEqual(ProjectFileTreeView.adjacentFile(in: roots, from: nil, forward: true), "end.txt")
+        XCTAssertNil(ProjectFileTreeView.adjacentFile(in: visible, from: "end.txt", forward: true))
+    }
+
     func testUnicodeWhitespaceAndSpecialFilenamesRemainExactRelativePaths() throws {
         let paths = ["中文目录/脚本 🐍.py", "folder with spaces/line\nbreak.js", "-leading-name.txt", ".配置.json"]
         for path in paths { try write(path) }

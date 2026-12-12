@@ -70,6 +70,7 @@ final class DiffRowsCanvas: NSView {
     var selected: Set<Int> = [] { didSet { if selected != oldValue { redrawAll() } } }
     var previewLines: Set<Int>? { didSet { if previewLines != oldValue { redrawAll() } } }
     var canSelect = false { didSet { if canSelect != oldValue { redrawAll() } } }
+    var showsCheckboxes = true { didSet { if showsCheckboxes != oldValue { redrawAll() } } }
     var onToggle: ((Int) -> Void)?
     var onEditPoint: ((Int) -> Void)?
     var searchHit: DiffSearchHit? {
@@ -359,7 +360,7 @@ final class DiffRowsPainter: NSView {
             NSRect(x: x, y: y, width: 2, height: height).fill()
         }
 
-        if changed {
+        if changed && canvas.showsCheckboxes {
             let box = NSRect(x: x + 6.5, y: y + 5.5, width: 11, height: 11)
             let path = NSBezierPath(roundedRect: box, xRadius: 2.5, yRadius: 2.5)
             let alpha: CGFloat = canvas.canSelect ? 1 : 0.4
@@ -449,6 +450,7 @@ struct DiffRowsView: NSViewRepresentable {
     let rowsKey: String
     let selected: Set<Int>
     let canSelect: Bool
+    var showsCheckboxes = true
     var unified = false
     var searchHit: DiffSearchHit?
     var previewLines: Set<Int>?
@@ -462,6 +464,7 @@ struct DiffRowsView: NSViewRepresentable {
         canvas.selected = selected
         canvas.previewLines = previewLines
         canvas.canSelect = canSelect
+        canvas.showsCheckboxes = showsCheckboxes
         canvas.searchHit = searchHit
         canvas.onToggle = onToggle
         canvas.onEditPoint = onEditPoint

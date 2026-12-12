@@ -22,8 +22,13 @@ struct FileEditorPane: View {
         let _ = PerfLog.body("FileEditorPane")
         VStack(spacing: 0) {
             if shownID == nil {
-                ContentUnavailableView("打开一个文件开始编辑", systemImage: "doc.text",
-                                       description: Text("在项目文件列表中选择文件。编辑保留在各自标签中，保存后才能暂存。"))
+                ContentUnavailableView {
+                    Label("打开一个文件开始编辑", systemImage: "doc.text")
+                } description: {
+                    Text("在文件树中单击预览，双击或开始编辑即可固定标签。点行号旁的改动标记可以单独暂存一段。")
+                } actions: {
+                    reopenTab
+                }
             } else {
                 HStack(spacing: 8) {
                     if isMarkdown {
@@ -74,6 +79,7 @@ struct FileEditorPane: View {
                             .disabled(!workspace.canNavigateBack)
                         Button("前往下一个位置") { navigate(back: false) }
                             .disabled(!workspace.canNavigateForward)
+                        reopenTab
                         Divider()
                         Button("全部保存（⇧⌘S）") { perform { try workspace.saveAll(); onSave() } }
                             .disabled(!workspace.hasUnsavedChanges)
@@ -190,6 +196,15 @@ struct FileEditorPane: View {
         .sheet(item: $comparedConflict) { EditorSaveConflictSheet(conflict: $0) }
     }
 
+    @ViewBuilder private var reopenTab: some View {
+        if let path = workspace.lastClosedPath {
+            Button("重新打开已关闭的标签「\((path as NSString).lastPathComponent)」") {
+                perform { try workspace.reopenLastClosedTab() }
+            }
+            .help(path)
+        }
+    }
+
     private var shownID: String? {
         guard let column else { return workspace.selectedDocumentID }
         return workspace.columns.index(of: column).flatMap { workspace.columns.columns[$0].selected }
@@ -239,8 +254,10 @@ struct EditorTabStrip: View {
                     ForEach(tabs) { document in
                         let dirty = document.isDirty
                         EditorTabButton(path: document.path, isDirty: dirty, selected: selectedID == document.id,
+                                        temporary: workspace.previewTabs.values.contains(document.id),
                                         underline: tabFill,
                                         onSelect: { select(document.id) },
+                                        onPin: { workspace.pinTab(document.id) },
                                         onClose: {
                                             if dirty && workspace.closingClosesFile(document.id, in: columnID) {
                                                 closeDocumentID = document.id; showsClosePrompt = true
@@ -272,13 +289,13 @@ struct EditorTabStrip: View {
                 guard let id = closeDocumentID else { return }
                 perform {
                     try workspace.save(id: id)
-                    try workspace.close(id: id)
+                    try workspace.closeTab(id: id, in: columnID)
                     onSave()
                 }
                 closeDocumentID = nil
             }
             Button("放弃改动并关闭", role: .destructive) {
-                if let id = closeDocumentID { perform { try workspace.close(id: id, discard: true) } }
+                if let id = closeDocumentID { perform { try workspace.closeTab(id: id, in: columnID, discard: true) } }
                 closeDocumentID = nil
             }
             Button("取消", role: .cancel) { closeDocumentID = nil }
@@ -314,8 +331,10 @@ private struct EditorTabButton: View, Equatable {
     let path: String
     let isDirty: Bool
     let selected: Bool
+    let temporary: Bool
     let underline: Namespace.ID
     let onSelect: () -> Void
+    let onPin: () -> Void
     let onClose: () -> Void
     let onCloseTabs: (EditorWorkspace.TabCloseScope) -> Void
     let fileURL: URL
@@ -327,7 +346,8 @@ private struct EditorTabButton: View, Equatable {
     var onMove: (Bool) -> Void = { _ in }
 
     nonisolated static func == (a: Self, b: Self) -> Bool {
-        a.path == b.path && a.isDirty == b.isDirty && a.selected == b.selected && a.underline == b.underline && a.fileURL == b.fileURL
+        a.path == b.path && a.isDirty == b.isDirty && a.selected == b.selected && a.temporary == b.temporary
+            && a.underline == b.underline && a.fileURL == b.fileURL
             && a.canSplit == b.canSplit && a.canMoveLeft == b.canMoveLeft && a.canMoveRight == b.canMoveRight
     }
     @State private var hovering = false
@@ -343,16 +363,20 @@ private struct EditorTabButton: View, Equatable {
                         .opacity(isDirty ? 1 : 0)
                         .dissolve(value: isDirty)
                         .accessibilityHidden(true)
-                    Text((path as NSString).lastPathComponent).lineLimit(1)
+                    Text((path as NSString).lastPathComponent).italic(temporary).lineLimit(1)
                         .themedFont(.system(size: 12, weight: selected ? .medium : .regular), points: 12)
                         .foregroundStyle(ThemeColor(token: selected ? .foreground : .secondaryText))
+                    if temporary {
+                        Text("预览").themedFont(.caption2, points: 10).foregroundStyle(.secondary)
+                    }
                 }
                 .padding(.leading, 9).padding(.vertical, 4)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.pressable)
+            .simultaneousGesture(TapGesture(count: 2).onEnded(onPin))
             .accessibilityAddTraits(selected ? .isSelected : [])
-            .accessibilityValue(isDirty ? "未保存" : "")
+            .accessibilityValue(isDirty ? "未保存" : temporary ? "临时预览" : "")
             Button(action: onClose) {
                 // The tab shows its × on hover; the × lights its own disc only under the pointer.
                 Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).frame(width: 16, height: 16)
@@ -376,8 +400,12 @@ private struct EditorTabButton: View, Equatable {
         }
         .onHover { hovering = $0 }
         .dissolve(value: hovering, animation: Motion.hover)
-        .help(path)
+        .help(temporary ? "\(path)\n双击标签或开始编辑即可固定" : path)
         .contextMenu {
+            if temporary {
+                Button("固定标签", action: onPin)
+                Divider()
+            }
             Button("关闭", action: onClose)
             Button("关闭其他") { onCloseTabs(.others) }
             Button("关闭左侧") { onCloseTabs(.left) }

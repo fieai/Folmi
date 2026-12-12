@@ -175,6 +175,50 @@ final class FolmiFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testDeliveryUsesSelectedRemoteAndPausesWhenFetchChangesOutgoingRange() async throws {
+        let demo = try await makeDemo(), parent = demo.root.deletingLastPathComponent()
+        let endpoint = parent.appendingPathComponent("demo-remote.git")
+        func git(_ args: [String]) async throws -> String {
+            try await CommandRunner.git(args, at: demo.root, environment: demo.environment)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        _ = try await git(["push", "--quiet", "demo", "v0.1:refs/heads/main"])
+        _ = try await git(["init", "--bare", "--quiet", "--template=", parent.appendingPathComponent("backup.git").path])
+        _ = try await git(["remote", "add", "backup", parent.appendingPathComponent("backup.git").path])
+        _ = try await git(["push", "--quiet", "backup", "HEAD^1:refs/heads/main"])
+        let model = FolmiModel(store: try makeStore())
+        _ = try await open(demo, in: model)
+        let repository = try XCTUnwrap(model.repository)
+        model.deliveryKind = .push; model.deliveryBranch = "main"; model.showDelivery = true
+        func count(for remote: String) async throws -> Int {
+            model.deliveryRemote = remote
+            let range = try XCTUnwrap(model.deliveryRange)
+            return try await repository.outgoingPreview(head: range.head, target: range.target).count
+        }
+        let backupCount = try await count(for: "backup"), demoCount = try await count(for: "demo")
+        XCTAssertEqual(backupCount, 3)
+        XCTAssertEqual(demoCount, 4)
+        XCTAssertEqual(model.snapshot?.unpushed, 3)
+
+        // Advance the remote without updating this client's tracking ref. It is still a fast-forward push,
+        // but the range on screen has changed from four commits to three.
+        _ = try await git(["push", "--quiet", endpoint.path, "HEAD^1:refs/heads/main"])
+        let before = try await git(["rev-parse", "HEAD^1"])
+        model.deliver()
+        try await eventually("取回后暂停") { !model.busy && model.deliveryPlan != nil }
+        XCTAssertEqual(model.deliveryPlan?.behind, 0)
+        XCTAssertNotNil(model.deliveryPlan?.reviewReason)
+        XCTAssertTrue(model.showDelivery)
+        XCTAssertEqual(model.deliveryRange?.target, before)
+        let paused = try await git(["--git-dir", endpoint.path, "rev-parse", "main"])
+        XCTAssertEqual(paused, before)
+        model.deliver()
+        try await eventually("重新确认推送") { !model.busy && !model.showDelivery }
+        let pushed = try await git(["--git-dir", endpoint.path, "rev-parse", "main"])
+        XCTAssertEqual(pushed, model.snapshot?.head)
+    }
+
+    @MainActor
     func testDeliveryLocksCommitAndAddressThenPushesOnlyToDisposableBareRemote() async throws {
         let demo = try await makeDemo()
         let model = FolmiModel(store: try makeStore())

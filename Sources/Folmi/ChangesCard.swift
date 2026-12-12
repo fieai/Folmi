@@ -97,7 +97,8 @@ struct TreePane: View {
                 ProjectFileTreeView(nodes: tree.roots, query: query,
                                     selectedPath: model.content == .editor ? model.editorChrome?.selected : model.selectedFileID,
                                     changedPaths: indicators.paths, busy: model.busy,
-                                    onOpen: model.editPath, changeCodes: indicators.codes, taskCounts: model.taskCounts,
+                                    onOpen: model.editPath, onPreview: model.previewPath,
+                                    changeCodes: indicators.codes, taskCounts: model.taskCounts,
                                     root: model.repositoryURL,
                                     onShowChanges: model.showChanges(ofPath:), onShowHistory: model.showFileHistory,
                                     onTerminalHere: model.openTerminal(at:isDirectory:),
@@ -343,6 +344,10 @@ struct ChangesPane: View {
             }
             if let count = model.snapshot?.stashCount, count > 0 {
                 StashEntryRow(model: model, count: count).padding(.horizontal, 10).padding(.bottom, 8)
+            }
+            if let snapshot = model.snapshot, let range = UpstreamRange(snapshot) {
+                Divider()
+                UpstreamJournal(model: model, range: range).id(range)
             }
             Divider()
             CommitSection(model: model)
@@ -590,7 +595,13 @@ struct ChangesPane: View {
         let added = tags.subtracting(current)
         let group: ChangeArea = added.first.flatMap { ChangeArea(rawValue: String($0.prefix { $0 != ":" })) } ?? model.area
         let prefix = group.rawValue + ":"
-        model.selectFiles(Set(tags.filter { $0.hasPrefix(prefix) }.map { String($0.dropFirst(prefix.count)) }), in: group)
+        let paths = Set(tags.filter { $0.hasPrefix(prefix) }.map { String($0.dropFirst(prefix.count)) })
+        if model.commitPreviewOrigin != nil, paths.count == 1, let path = paths.first,
+           model.commitPreviewFiles(in: group).contains(where: { $0.path == path }) {
+            model.previewCommit(in: group, path: path)
+        } else {
+            model.selectFiles(paths, in: group)
+        }
     }
 }
 
@@ -744,10 +755,28 @@ struct CommitSection: View {
         let _ = PerfLog.body("CommitSection")
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("已暂存 \(model.stagedCount) 个文件").themedFont(.callout.weight(.medium), points: 12)
+                if model.showCommitComposer {
+                    Button {
+                        model.previewCommit(in: .staged)
+                    } label: {
+                        Label("预览提交 · \(model.commitPreviewFiles(in: .staged).count)", systemImage: "eye")
+                            .themedFont(.callout.weight(.medium), points: 12)
+                    }
+                    .buttonStyle(.link).disabled(model.busy)
+                    .accessibilityIdentifier("preview-commit")
+                } else {
+                    Text("已暂存 \(model.stagedCount) 个文件").themedFont(.callout.weight(.medium), points: 12)
+                }
                 Spacer()
                 // The message box opens under the button and the list above makes room, rather than jumping up.
-                Button { withMotion(Motion.reveal) { model.showCommitComposer.toggle() } } label: {
+                Button {
+                    withMotion(Motion.reveal) {
+                        if model.showCommitComposer {
+                            model.closeCommitPreview()
+                            model.showCommitComposer = false
+                        } else { model.prepareCommitComposer() }
+                    }
+                } label: {
                     Text(model.showCommitComposer ? "收起说明" : "准备提交").motionContent(model.showCommitComposer)
                 }
                     .controlSize(.small).disabled(model.busy)

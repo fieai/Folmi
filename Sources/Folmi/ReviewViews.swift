@@ -336,15 +336,30 @@ struct CommitCheckView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else if let check = model.commitCheck, !check.findings.isEmpty || !model.unreviewedStaged.isEmpty {
             let unreviewed = model.unreviewedStaged
+            let paths = unreviewed.keys.sorted()
             let needsConfirm = check.blocking || !unreviewed.isEmpty
             let confirmed = model.commitCheckOverride == check.fingerprint
             VStack(alignment: .leading, spacing: 4) {
                 Label(needsConfirm ? (confirmed ? "提交前检查：已确认" : "提交前检查：需要确认") : "提交前检查：提醒",
                       systemImage: check.blocking ? "exclamationmark.octagon" : "exclamationmark.triangle")
                     .themedFont(.caption.weight(.semibold), points: 10).foregroundStyle(check.blocking ? .red : .orange)
-                ForEach(unreviewed.keys.sorted().prefix(3), id: \.self) { path in
-                    Text("没验收 · \(path) \(unreviewed[path] ?? 0) 处").themedFont(.caption2, points: 10).foregroundStyle(.secondary)
-                        .lineLimit(1).truncationMode(.middle)
+                ForEach(paths.prefix(3), id: \.self) { path in
+                    Button { model.previewCommit(in: .staged, path: path, revealUnreviewed: true) } label: {
+                        Text("没验收 · \(path) \(unreviewed[path] ?? 0) 处").themedFont(.caption2, points: 10)
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                    .buttonStyle(.link)
+                    .disabled(model.busy || check.fingerprint != model.snapshot?.fingerprint)
+                    .help("查看 \(path) 本次要提交的改动")
+                    .accessibilityIdentifier("preview-unreviewed-\(path)")
+                }
+                if paths.count > 3 {
+                    Menu("还有 \(paths.count - 3) 个文件没验收") {
+                        ForEach(paths.dropFirst(3), id: \.self) { path in
+                            Button(path) { model.previewCommit(in: .staged, path: path, revealUnreviewed: true) }
+                        }
+                    }
+                    .controlSize(.small).disabled(model.busy || check.fingerprint != model.snapshot?.fingerprint)
                 }
                 ForEach(check.findings.prefix(5), id: \.self) { finding in
                     Text("\(finding.label) · \(finding.path) \(finding.detail)").themedFont(.caption2, points: 10).foregroundStyle(.secondary)

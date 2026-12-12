@@ -38,9 +38,10 @@ extension FolmiModel {
                 saved[index].selectedChangePath = selectedFileID
             }
             if let editor = editors[path] {
+                let columns = editor.sessionColumns
                 saved[index].editorTabs = editor.sessionState()
-                saved[index].selectedEditorPath = editor.selectedDocumentID
-                saved[index].editorColumns = editor.columns.isSplit ? editor.columns : nil
+                saved[index].selectedEditorPath = columns.selected
+                saved[index].editorColumns = columns.isSplit ? columns : nil
             }
             saved[index].reviewComments = reviewComments.filter { $0.projectPath == path }
             if let tabs = terminals[path], !tabs.isEmpty {

@@ -90,6 +90,7 @@ extension GitRepository {
         public let fingerprint: String
         /// Tracked files have changes; only a fast-forward that git can carry them through is possible.
         public let hasTrackedChanges: Bool
+        public let preview: TransferPreview?
         public var upToDate: Bool { behind == 0 }
         public var diverged: Bool { ahead > 0 && behind > 0 }
 
@@ -105,7 +106,10 @@ extension GitRepository {
         public func blocked(_ kind: PullKind) -> String? {
             if upToDate { return "已经是最新的，没有可拉取的提交。" }
             switch kind {
-            case .fastForward: return ahead > 0 ? "本地有 \(ahead) 个提交远端没有，不能直接快进；选择变基或合并。" : nil
+            case .fastForward:
+                if ahead > 0 { return "本地有 \(ahead) 个提交远端没有，不能直接快进；选择变基或合并。" }
+                if preview?.fastForwardBlocked == true { return "远端和本地改到了同一些文件，无法直接快进。请先提交或暂放，再重新取回。" }
+                return nil
             case .rebase, .merge:
                 return hasTrackedChanges ? "工作区或暂存区有改动。先提交或暂放改动，\(kind == .rebase ? "变基" : "合并")遇到冲突时才能完整恢复。" : nil
             }
@@ -113,6 +117,10 @@ extension GitRepository {
     }
 
     public func pullPlan() async throws -> PullPlan {
+        try readPullPlan(includePreview: true)
+    }
+
+    private func readPullPlan(includePreview: Bool) throws -> PullPlan {
         let current = try state(), git = try runner()
         guard let head = current.head else { throw FolmiError.unsupported("项目还没有提交。") }
         guard current.branch != "(detached)", current.branch != "HEAD" else { throw FolmiError.unsupported("当前不在分支上（游离的 HEAD），无法拉取。") }
@@ -122,10 +130,14 @@ extension GitRepository {
         guard try operationInProgress(git) == nil else { throw FolmiError.unsupported("还有没完成的变基或合并，先继续或放弃它。") }
         let target = try git.run(["rev-parse", "--verify", "--quiet", "@{upstream}^{commit}"], allowFailure: true)
         guard target.status == 0 else { throw FolmiError.unsupported("上游分支 \(upstream) 还没有取回到本地，先取回一次。") }
-        let counts = try git.run(["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]).text.split(whereSeparator: \.isWhitespace)
-        return PullPlan(branch: current.branch, upstream: upstream, head: head, target: target.text.trimmingCharacters(in: .whitespacesAndNewlines),
-                        ahead: counts.first.flatMap { Int($0) } ?? 0, behind: counts.dropFirst().first.flatMap { Int($0) } ?? 0,
-                        fingerprint: current.fingerprint, hasTrackedChanges: current.files.contains { !$0.isUntracked })
+        let tip = target.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let counts = try git.run(["rev-list", "--left-right", "--count", "\(head)...\(tip)"]).text.split(whereSeparator: \.isWhitespace)
+        let behind = counts.dropFirst().first.flatMap { Int($0) } ?? 0
+        let preview = includePreview && behind > 0
+            ? try Self.transferPreview(tip: tip, other: head, incoming: current, count: behind, git: git) : nil
+        return PullPlan(branch: current.branch, upstream: upstream, head: head, target: tip,
+                        ahead: counts.first.flatMap { Int($0) } ?? 0, behind: behind, fingerprint: current.fingerprint,
+                        hasTrackedChanges: current.files.contains { !$0.isUntracked }, preview: preview)
     }
 
     public enum PullOutcome: Sendable, Equatable {
@@ -141,7 +153,8 @@ extension GitRepository {
         let target = try git.run(["rev-parse", "--verify", "--quiet", "@{upstream}^{commit}"], allowFailure: true).text
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard current.head == plan.head, current.branch == plan.branch, target == plan.target else { throw FolmiError.staleSnapshot }
-        let fresh = try await pullPlan()
+        let fresh = try readPullPlan(includePreview: false)
+        guard fresh.target == plan.target, fresh.upstream == plan.upstream else { throw FolmiError.staleSnapshot }
         if let reason = fresh.blocked(kind) { throw FolmiError.unsupported(reason) }
         switch kind {
         case .fastForward:

@@ -221,7 +221,7 @@ struct SideBySideDiff: View {
     var onExplain: ((DiffHunk, FileDiff) -> Void)?
     var onHandToAgent: ((DiffHunk, FileDiff) -> Void)?
     var agentTitle = "agent"
-    var layout: DiffLayout = .sideBySide
+    var layout: DiffLayout = .automatic
     var commentReveal: ReviewCommentReveal?
     var onEditPoint: ((DiffEditPoint, FileDiff) -> Void)?
     var editReveal: DiffEditReturn?
@@ -420,15 +420,15 @@ struct SideBySideFile: View {
                     Text(diff.file.path)
                         .themedFont(.system(size: 12, weight: .semibold, design: .monospaced), points: 12)
                         .lineLimit(1).truncationMode(.middle).help(diff.file.path)
-                    Text("左右对照 · 两侧可分别横向滚动")
-                        .themedFont(.caption2, points: 10).foregroundStyle(.secondary)
+                    Text(unified ? "统一差异 · 红色为删除，绿色为新增" : "左右对照 · 两侧可分别横向滚动")
+                        .themedFont(.caption2, points: 10).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 4)
-                Button("编辑") { onEditFile(diff.file.path) }.disabled(busy)
+                Button("编辑") { onEditFile(diff.file.path) }.disabled(busy).fixedSize()
                 Button(diff.area == .working ? "暂存文件" : "取消暂存") {
                     if diff.area == .working { onStageFile(diff.file) }
                     else { onUnstageFile(diff.file) }
-                }.disabled(busy)
+                }.disabled(busy).fixedSize()
             }
             .controlSize(.small).padding(10)
             .background(Color.theme(theme, \.header))
@@ -550,7 +550,7 @@ struct SideBySideFile: View {
             scope.hunkID == nil || scope.hunkID == hunkID ? scope.lineIDs : nil
         }
         return DiffRowsView(rows: rows, rowsKey: diff.fingerprint + "\0" + (hunkID ?? "untracked") + "\0\(rows.count)",
-                            selected: hunkID == nil ? [] : selected, canSelect: canSelect,
+                            selected: hunkID == nil ? [] : selected, canSelect: canSelect, showsCheckboxes: !readOnly,
                             unified: unified, searchHit: hit, previewLines: preview, onToggle: { onToggleLine($0, diff) },
                             onEditPoint: rowEditor(hunk: hunk))
             .frame(height: DiffCanvasMetrics.height(rows: DiffRowsCanvas.displayCount(rows, unified: unified)))
@@ -617,6 +617,8 @@ struct SideBySideFile: View {
     private func hunkToolbar(_ hunk: DiffHunk, partialAllowed: Bool) -> some View {
         let picked = Set(hunk.lines.filter { selected.contains($0.id) && ($0.kind == .addition || $0.kind == .deletion) }.map(\.id))
         let count = picked.count
+        let compact = columnWidth < 320
+        let moveDiscard = columnWidth < 210 && partialAllowed && diff.area == .working && onDiscardHunk != nil
         return HStack(spacing: 8) {
             if quietHunkActions || !seenHunkIDs.isEmpty {
                 let seen = seenHunkIDs.contains(hunk.id)
@@ -645,22 +647,17 @@ struct SideBySideFile: View {
                 .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             Spacer(minLength: 4)
             let actionsShown = !quietHunkActions || currentHunkID == hunk.id || hoveredHunk == hunk.id || commentingHunk == hunk.id
-            if actionsShown, let onExplain {
-                Button("解释") { onExplain(hunk, diff) }.help("让 AI 用几句话说明这处改了什么、有没有风险")
-            }
-            if actionsShown, let onHandToAgent {
-                Button("交给 \(agentTitle)") { onHandToAgent(hunk, diff) }
-                    .help("把这处改动（选了行就是选中的行）放进 \(agentTitle) 会话的输入框，不会直接发送")
-            }
+            if actionsShown && !compact { agentActions(hunk) }
             if !readOnly && actionsShown {
             if diff.canEditPoint, let onEditPoint {
-                Button("编辑这一处") {
+                Button(compact ? "编辑" : "编辑这一处") {
                     if let point = DiffEditPoint.inHunk(hunk, selected: selected) { onEditPoint(point, diff) }
                 }
-                .disabled(busy)
+                .disabled(busy).fixedSize()
                 .help("在编辑器里打开这处改动，选了行就从选中的行开始")
             }
-            Button(count > 0 ? "评论选中 \(count) 行" : "评论此块") { commentingHunk = hunk.id }
+            Button(compact ? "评论" : count > 0 ? "评论选中 \(count) 行" : "评论此块") { commentingHunk = hunk.id }
+                .fixedSize()
                 .help("写一条审查评论，之后可一次性发送到终端")
                 .popover(isPresented: Binding(get: { commentingHunk == hunk.id }, set: { if !$0 { commentingHunk = nil } }), arrowEdge: .bottom) {
                     ReviewCommentComposer(title: "\(diff.file.path) · \(count > 0 ? "选中 \(count) 行" : "整块")",
@@ -676,19 +673,30 @@ struct SideBySideFile: View {
                     }.buttonStyle(.folmiProminent)
                         .onHover { previewAction(hunk.id, lines: selected, inside: $0) }
                 }
-                Button(diff.area == .working ? "暂存此块" : "取消暂存此块") { applyHunk(hunk) }
-                    .onHover { previewAction(hunk.id, lines: [], inside: $0) }
+                if count == 0 || !compact {
+                    Button(diff.area == .working ? "暂存此块" : "取消暂存此块") { applyHunk(hunk) }
+                        .onHover { previewAction(hunk.id, lines: [], inside: $0) }
+                }
             }
             .disabled(busy || !partialAllowed)
-            if diff.area == .working, partialAllowed, let onDiscardHunk {
-                Button(count > 0 ? "丢弃选中的 \(count) 行…" : "丢弃此块…", role: .destructive) {
-                    onDiscardHunk(hunk, diff, picked.isEmpty ? nil : picked)
+            .fixedSize()
+            if !moveDiscard && partialAllowed { discardAction(hunk, picked: picked) }
+            }
+            }
+            if compact && actionsShown && (onExplain != nil || onHandToAgent != nil || (!readOnly && !quietHunkActions && (count > 0 || moveDiscard))) {
+                Menu {
+                    agentActions(hunk)
+                    if !readOnly && !quietHunkActions {
+                        if count > 0 {
+                            Button(diff.area == .working ? "暂存此块" : "取消暂存此块") { applyHunk(hunk) }
+                                .disabled(busy || !partialAllowed)
+                        }
+                        if moveDiscard { discardAction(hunk, picked: picked) }
+                    }
+                } label: {
+                    Label("此块的更多操作", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
                 }
-                .disabled(busy || discardBlocker != nil)
-                .help(discardBlocker ?? "确认后执行，⌥⌘Z 可撤销")
-                .onHover { previewAction(hunk.id, lines: picked, inside: $0) }
-            }
-            }
+                .menuStyle(.borderlessButton).fixedSize().help("此块的更多操作")
             }
         }
         .controlSize(.mini)
@@ -703,6 +711,27 @@ struct SideBySideFile: View {
         }
         .overlay(alignment: .leading) {
             if currentHunkID == hunk.id { Rectangle().fill(ThemeColor(token: .accent)).frame(width: 3) }
+        }
+    }
+
+    @ViewBuilder private func agentActions(_ hunk: DiffHunk) -> some View {
+        if let onExplain {
+            Button("解释") { onExplain(hunk, diff) }.help("让 AI 用几句话说明这处改了什么、有没有风险")
+        }
+        if let onHandToAgent {
+            Button("交给 \(agentTitle)") { onHandToAgent(hunk, diff) }
+                .help("把这处改动（选了行就是选中的行）放进 \(agentTitle) 会话的输入框，不会直接发送")
+        }
+    }
+
+    @ViewBuilder private func discardAction(_ hunk: DiffHunk, picked: Set<Int>) -> some View {
+        if diff.area == .working, let onDiscardHunk {
+            Button(picked.isEmpty ? "丢弃此块…" : "丢弃选中的 \(picked.count) 行…", role: .destructive) {
+                onDiscardHunk(hunk, diff, picked.isEmpty ? nil : picked)
+            }
+            .disabled(busy || discardBlocker != nil)
+            .help(discardBlocker ?? "确认后执行，⌥⌘Z 可撤销")
+            .onHover { previewAction(hunk.id, lines: picked, inside: $0) }
         }
     }
 

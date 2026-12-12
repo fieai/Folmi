@@ -174,6 +174,25 @@ final class PaneColumnsTests: XCTestCase {
         XCTAssertEqual(reopened.selectedDocumentID, "b.txt")
     }
 
+    @MainActor
+    func testPreviewsStayInTheirOwnColumnsAndSplittingPinsTheFile() throws {
+        let editor = EditorWorkspace(root: try project(["a.txt", "b.txt", "c.txt", "d.txt"]))
+        let left = editor.columns.activeID
+        try editor.open(path: "a.txt", temporary: true)
+        let right = try XCTUnwrap(editor.columns.split("a.txt", from: left, toRight: true, move: false))
+        XCTAssertTrue(editor.previewTabs.isEmpty)
+        try editor.open(path: "b.txt", temporary: true)
+        editor.columns.activate(left)
+        try editor.open(path: "c.txt", temporary: true)
+        try editor.open(path: "d.txt", temporary: true)
+        XCTAssertEqual(editor.previewTabs, [left: "d.txt", right: "b.txt"])
+        XCTAssertEqual(editor.columns.columns.map(\.tabs), [["a.txt", "d.txt"], ["a.txt", "b.txt"]])
+        let restored = EditorWorkspace(root: editor.root)
+        restored.restoreSession(tabs: editor.sessionState(), selectedPath: editor.sessionColumns.selected, columns: editor.sessionColumns)
+        XCTAssertEqual(restored.columns.columns.map(\.tabs), [["a.txt"], ["a.txt"]])
+        XCTAssertTrue(restored.previewTabs.isEmpty)
+    }
+
     // MARK: Model
 
     @MainActor
@@ -181,11 +200,18 @@ final class PaneColumnsTests: XCTestCase {
         let (model, _) = try await openDemo()
         defer { _ = model.prepareToQuit() }
         let editor = try XCTUnwrap(model.editorWorkspace)
+        XCTAssertEqual(model.diffLayout, .automatic)
+        XCTAssertTrue(model.diffLayout.usesUnified(width: 480))
+        XCTAssertFalse(model.diffLayout.usesUnified(width: 960))
+        model.diffLayout = .sideBySide
         let change = try XCTUnwrap(model.snapshot?.files.first { $0.hasWorking && !$0.isUntracked && $0.worktreeCode != "D" })
         model.selectFile(change)
         try await eventually { model.fileDiffs.first?.file.path == change.path }
         XCTAssertEqual(model.content, .diff)
         model.editBeside(try XCTUnwrap(model.fileDiffs.first))
+        XCTAssertFalse(model.diffLayout.usesUnified(width: 480), "Explicit side-by-side survives a split")
+        model.diffLayout = .unified
+        XCTAssertTrue(model.diffLayout.usesUnified(width: 960))
         XCTAssertEqual(editor.columns.columns.map(\.isDiff), [true, false], "the diff on the left, the file on the right")
         XCTAssertEqual(model.content, .editor)
         XCTAssertEqual(editor.selectedDocumentID, change.path)

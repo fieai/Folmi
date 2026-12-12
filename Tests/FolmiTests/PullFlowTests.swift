@@ -1,4 +1,5 @@
 import XCTest
+import SwiftUI
 import FolmiCore
 @testable import Folmi
 
@@ -30,6 +31,25 @@ final class PullFlowTests: XCTestCase {
         model.open(demo.root, environment: demo.environment, demo: true)
         try await eventually("打开演示项目") { !model.busy && model.snapshot != nil }
         return (model, demo)
+    }
+
+    @MainActor
+    func testPullPreviewShowsTheIncomingTitleFileAndWorkingTreeImpact() async throws {
+        let (model, _) = try await openDemo()
+        model.preparePull()
+        try await eventually("读取拉取清单") { !model.pullLoading }
+        let preview = try XCTUnwrap(model.pullPlan?.preview)
+        XCTAssertEqual(preview.files.map(\.path), ["docs/team.md"])
+        XCTAssertEqual(preview.localFileCount, model.snapshot?.files.count)
+        let hosting = NSHostingView(rootView: PullSheet(model: model))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = hosting; window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        try await Task.sleep(for: .milliseconds(400))
+        let text = try ScreenText.read(hosting).replacingOccurrences(of: " ", with: "")
+        XCTAssertTrue(text.contains("添加团队约定"), text)
+        XCTAssertTrue(text.contains("docs/team.md"), text)
+        XCTAssertTrue(text.contains("无重叠"), text)
     }
 
     @MainActor

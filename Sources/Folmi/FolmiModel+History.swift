@@ -100,7 +100,11 @@ extension FolmiModel {
                     await selectCommit(target, debounce: false)
                     PerfLog.uiPhase(trace, "selectedDetail", since: detailsStarted)
                 }
-            } else { selectedCommitID = nil; commitDetail = nil; selectedCommitFile = nil; commitFileDiff = nil }
+            } else {
+                commitRequest = UUID()
+                selectedCommitID = nil; commitDetail = nil; selectedCommitFile = nil; commitFileDiff = nil
+                historyLocalArea = nil; compareBaseID = nil
+            }
         } catch { if historyRequest == request { report(error, title: "读取提交历史失败") } }
     }
 
@@ -126,16 +130,23 @@ extension FolmiModel {
     var historyMode: HistoryBranchMode { HistoryBranchMode(historyScope) }
 
     /// The comparison temporarily takes over the list. Returning brings back the user's saved branch selection.
-    func setHistoryComparison(_ comparison: BranchOverview.Comparison?) {
-        guard comparison != historyComparison else { return }
+    func setHistoryComparison(_ comparison: BranchOverview.Comparison?, selecting id: String? = nil) {
+        guard comparison != historyComparison || id != nil else { return }
         historyRequest = UUID(); commitRequest = UUID()
         historyComparison = comparison
         if comparison != nil { historyPath = nil }
-        historySearch = nil; compareBaseID = nil
+        historySearch = nil; compareBaseID = nil; historyLocalArea = nil
         history = []; historyFilterFields = []; historyRevision &+= 1
         historyHasMore = false; historyLoading = true; historyRequestedLimit = Self.historyLimit
-        selectedCommitID = nil; commitDetail = nil; selectedCommitFile = nil; commitFileDiff = nil
+        selectedCommitID = id; commitDetail = nil; selectedCommitFile = nil; commitFileDiff = nil
         Task { await loadHistory() }
+    }
+
+    func showTransferHistory(_ side: BranchOverview.Comparison.Side, commit: String) {
+        guard !busy, let snapshot, snapshot.upstream != nil else { return }
+        content = .history
+        focusPane(.editor)
+        setHistoryComparison(.init(localRef: "refs/heads/" + snapshot.branch, side: side), selecting: commit)
     }
 
     /// 自选 starts from the branches picked last time, or from what is on screen now.
@@ -234,6 +245,18 @@ extension FolmiModel {
         let previousFile = selectedCommitFile
         selectedCommitID = id
         do {
+            if historyLocalArea == .staged, snapshot?.files.contains(where: \.isConflict) == true {
+                historyLocalArea = nil
+            }
+            if let area = historyLocalArea, let state = snapshot {
+                if debounce { try await Task.sleep(for: .milliseconds(80)) }
+                guard commitRequest == request, self.repository === repository else { return }
+                let detail = try await repository.compareDetail(base: id, area: area, snapshot: state)
+                guard commitRequest == request, self.repository === repository, snapshot?.fingerprint == state.fingerprint else { return }
+                selectedCommitAbilities = nil
+                await displayCommit(detail, previousFile: previousFile, request: request)
+                return
+            }
             let comparing = compareBaseID.flatMap { $0 == id ? nil : $0 }
             let key = (comparing ?? "") + "\0" + id
             let head = snapshot?.head, remotes = snapshot?.remoteBranches
@@ -264,14 +287,17 @@ extension FolmiModel {
                 historyAbilities[id] = abilities
             }
             selectedCommitAbilities = abilities
-            commitDetail = detail
-            // Filtered to one file: open that file in each commit (under its old name too, when it was renamed later).
-            let file = historyPath.flatMap { path in detail.files.first { $0.path == path } }
-                ?? detail.files.first { $0.path == previousFile } ?? detail.files.first
-            selectedCommitFile = file?.path
-            commitFileDiff = nil
-            if let file { await loadCommitFile(file, request: request, detail: detail) }
+            await displayCommit(detail, previousFile: previousFile, request: request)
         } catch { if commitRequest == request { report(error, title: "读取提交失败") } }
+    }
+
+    private func displayCommit(_ detail: CommitDetail, previousFile: String?, request: UUID) async {
+        commitDetail = detail
+        let file = historyPath.flatMap { path in detail.files.first { $0.path == path } }
+            ?? detail.files.first { $0.path == previousFile } ?? detail.files.first
+        selectedCommitFile = file?.path
+        commitFileDiff = nil
+        if let file { await loadCommitFile(file, request: request, detail: detail) }
     }
 
     func selectCommitFile(_ file: CommitFileChange) {
@@ -291,15 +317,40 @@ extension FolmiModel {
         } catch { if commitRequest == request { report(error, title: "读取提交差异失败") } }
     }
 
-    /// Compares every later selection against this commit, or ends comparing with nil.
-    func setCompareBase(_ id: String?) {
-        guard compareBaseID != id else { return }
-        compareBaseID = id
+    /// Git lists children before their parents. Use that order even when the user picks the newer commit first.
+    func selectHistoryRow(_ id: String, extending: Bool) async {
+        guard extending, let selected = selectedCommitID,
+              let first = history.firstIndex(where: { $0.id == selected }),
+              let second = history.firstIndex(where: { $0.id == id }) else {
+            await selectCommit(id)
+            return
+        }
+        if let base = compareBaseID, id == base || id == selected {
+            await compareHistory(base: nil, selected: id == base ? selected : base)
+        } else if id != selected {
+            await compareHistory(base: history[max(first, second)].id, selected: history[min(first, second)].id)
+        }
+    }
+
+    func compareHistory(base: String?, selected: String, local: ChangeArea? = nil) async {
+        guard selectedCommitID != selected || compareBaseID != base || historyLocalArea != local else { return }
+        compareBaseID = base
+        historyLocalArea = local
         // Until the new comparison loads, the old list still describes the previous pair.
-        commitRequest = UUID()
         commitDetail = nil
         commitFileDiff = nil
-        if let selected = selectedCommitID { Task { await selectCommit(selected) } }
+        await selectCommit(selected, debounce: false)
+    }
+
+    /// Compares every later selection against this commit, or ends comparing with nil.
+    func setCompareBase(_ id: String?) {
+        guard let selected = selectedCommitID else { return }
+        Task { await compareHistory(base: id, selected: selected) }
+    }
+
+    func compareHistoryWithLocal(_ area: ChangeArea) async {
+        guard let selected = selectedCommitID else { return }
+        await compareHistory(base: nil, selected: selected, local: historyLocalArea == area ? nil : area)
     }
 
     /// Rewrites the latest commit's message; ⌘Z puts the old commit back.
@@ -316,11 +367,17 @@ extension FolmiModel {
         }
     }
 
+    /// Undo must capture the paths the commit touched, even if a comparison shows a different set.
+    func cachedCommitPaths(_ id: String) -> [String] {
+        guard let detail = commitDetail, detail.id == id, compareBaseID == nil, detail.localComparison == nil else { return [] }
+        return detail.files.map(\.path)
+    }
+
     /// Revert or cherry-pick into the work tree, with git's message in the commit box: the result is reviewed and
     /// accepted like any other change before it can be committed (staging it directly would skip that). ⌘Z clears it.
     func applyCommit(_ id: String, kind: GitRepository.ApplyKind) {
         guard let repository, let state = snapshot else { return }
-        let paths = commitDetail?.id == id && compareBaseID == nil ? (commitDetail?.files.map(\.path) ?? []) : []
+        let paths = cachedCommitPaths(id)
         let title = kind == .revert ? "撤回提交 \(id.prefix(7))" : "挑选提交 \(id.prefix(7))"
         mutateUndoable(title, capture: {
             let touched = paths.isEmpty ? try await repository.commitDetail(id).files.map(\.path) : paths

@@ -128,6 +128,8 @@ struct GutterPeekView: View {
                 .frame(maxHeight: 220)
                 .background(ThemeColor(token: .removed, opacity: 0.07), in: RoundedRectangle(cornerRadius: 6))
             }
+            Text(stageHelp).themedFont(.caption, points: 10).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             HStack {
                 Button("还原这段", action: onRevert).help("用暂存区内容替换编辑器里的这段，可以撤销（⌘Z）")
                 Button("暂存这段", action: onStage).disabled(!canStage).help(stageHelp)

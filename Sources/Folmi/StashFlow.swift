@@ -167,7 +167,7 @@ extension FolmiModel {
         let verb = kind == .revert ? "撤回" : "挑选"
         // Named for why it exists, so in the list it does not read like something the user put aside on purpose.
         let message = "\(verb) \(id.prefix(7)) 前自动暂放 · " + defaultStashMessage
-        let paths = commitDetail?.id == id && compareBaseID == nil ? (commitDetail?.files.map(\.path) ?? []) : []
+        let paths = cachedCommitPaths(id)
         let title = "\(verb)提交 \(id.prefix(7))"
         mutate("先暂放改动再\(verb)") { [weak self] in
             let entry = try await repository.stashAll(message: message, expectedFingerprint: state.fingerprint)

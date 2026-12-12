@@ -208,7 +208,7 @@ struct PullSheet: View {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("从远端拉取").themedFont(.title3.weight(.semibold), points: 15)
-                    Text("把远端分支上的新提交取到本地。先看要执行的命令，确认后再拉取；拉取后 ⌥⌘Z 可以回到拉取前。")
+                    Text("先看远端改了哪些文件。确认拉取后，按 ⌥⌘Z 可以回到拉取前。")
                         .themedFont(.caption, points: 10).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
@@ -216,6 +216,10 @@ struct PullSheet: View {
 
             if let plan = model.pullPlan {
                 summary(plan)
+                if let preview = plan.preview {
+                    TransferSummary(model: model, preview: preview, title: "待拉取 \(preview.count) 个提交 · \(plan.upstream)", incoming: true)
+                        .id(preview.tip + plan.head)
+                }
                 if plan.ahead > 0 && !plan.upToDate {
                     VStack(alignment: .leading, spacing: 6) {
                         ThemedSegmented(options: [(GitRepository.PullKind.rebase, "变基到远端之上"), (.merge, "合并")],
@@ -229,15 +233,16 @@ struct PullSheet: View {
                 }
                 if !plan.upToDate {
                     VStack(alignment: .leading, spacing: 8) {
-                        Label("将要执行的命令", systemImage: "terminal").themedFont(.caption.weight(.medium), points: 10)
-                        Text(plan.command(model.pullKind))
-                            .themedFont(.system(size: 12, design: .monospaced), points: 12)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
                         Text(model.pullKind == .fastForward
-                             ? "只快进：本地没有远端缺少的提交时才会执行，不会产生合并提交。没提交的改动会保留；和远端改到同一些文件时会拒绝，什么都不改。"
-                             : "遇到冲突会停在中途：解决冲突后继续，或者放弃，回到拉取前的样子。")
+                             ? "只快进，保留本地未提交的改动。可能覆盖本地文件时，Git 会停止拉取。"
+                             : "冲突预测按合并计算。变基会逐笔应用提交，结果可能不同。遇到冲突可以解决后继续，也可以放弃。")
                             .themedFont(.caption, points: 10).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        DisclosureGroup("将要执行的命令") {
+                            Text(plan.command(model.pullKind))
+                                .themedFont(.system(size: 12, design: .monospaced), points: 12)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }.themedFont(.caption.weight(.medium), points: 10)
                     }
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -277,7 +282,7 @@ struct PullSheet: View {
                     .buttonStyle(.folmiProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!model.canPull)
-                    .help(model.pullBlockedReason ?? "执行上面列出的命令")
+                    .help(model.pullBlockedReason ?? "按预览拉取远端提交")
             }
         }
         .padding(22)

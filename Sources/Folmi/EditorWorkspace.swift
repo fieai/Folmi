@@ -58,9 +58,19 @@ final class EditorWorkspace: ObservableObject {
     let root: URL
     let singleFilePath: String?
     @Published var documents: [EditorDocument] = []
+    /// Browsing in one column must not replace a file being compared in another.
+    @Published private(set) var previewTabs: [UUID: String] = [:]
+    /// Only the location of an explicitly closed tab, never discarded text.
+    @Published private var lastClosedTab: (column: UUID, state: EditorTabState, readerLine: Int?)?
+    var lastClosedPath: String? { lastClosedTab?.state.path }
     /// The 编辑 page's columns (向左拆分 / 向右拆分). Each holds some of `documents` as tabs; one file can be in two.
     @Published var columns = PaneColumns() {
         didSet {
+            // Moving a preview or splitting it into a second column makes it a regular tab.
+            for (id, path) in previewTabs where !columns.columns.contains(where: { $0.id == id && $0.tabs.contains(path) })
+                || columns.columns.contains(where: { $0.id != id && $0.tabs.contains(path) }) {
+                previewTabs[id] = nil
+            }
             let removed = Set(oldValue.columns.map(\.id)).subtracting(columns.columns.map(\.id))
             for id in removed {
                 readingByColumn[id] = nil
@@ -300,15 +310,30 @@ final class EditorWorkspace: ObservableObject {
     /// Opens a tab for the file. Pictures and documents open as a preview; so does a file that is not UTF-8 text or is
     /// too big to edit. `asText` opens an SVG's source in place of its preview tab.
     /// `column` puts the tab in that column; otherwise a file already open shows in the column that has it.
-    func open(path: String, asText: Bool = false, in column: UUID? = nil) throws {
+    func open(path: String, asText: Bool = false, in column: UUID? = nil, temporary: Bool = false) throws {
         let components = try safeComponents(path)
         let normalizedPath = components.joined(separator: "/")
         guard singleFilePath == nil || singleFilePath == normalizedPath else { throw FileEditorError.unsafePath }
+        let existing = documents.firstIndex { $0.id == normalizedPath }
+        let preview = temporary && existing == nil
+        let replaced = preview ? previewTabs[column ?? columns.activeID] : nil
         func show() {
+            if lastClosedPath == normalizedPath { lastClosedTab = nil }
+            // A previous search jump must not take focus back from the tree when a new editor is built.
+            if temporary { navigationColumn = nil; navigationReaderLine = nil }
+            // Read first so a failed preview leaves both the old tab and its selection intact.
+            if let replaced, let index = documents.firstIndex(where: { $0.id == replaced && !$0.isDirty }) {
+                columns.replace(replaced, with: normalizedPath)
+                // Keep the strip order on restart if this preview is later pinned.
+                documents.swapAt(index, documents.count - 1)
+                removeDocument(at: documents.count - 1)
+            }
             if let column, columns.index(of: column) != nil { columns.select(normalizedPath, in: column) }
             else { selectedDocumentID = normalizedPath }
+            if preview { previewTabs[columns.activeID] = normalizedPath }
+            else if !temporary { pinTab(normalizedPath) }
         }
-        if let index = documents.firstIndex(where: { $0.id == normalizedPath }) {
+        if let index = existing {
             guard asText, documents[index].preview != nil else { show(); return }
             let text = try readText(normalizedPath)
             documents[index] = EditorDocument(id: normalizedPath, path: normalizedPath, text: text.text, originalText: text.text,
@@ -317,7 +342,7 @@ final class EditorWorkspace: ObservableObject {
             show()
             return
         }
-        guard documents.count < 100 else { throw FileEditorError.tooManyOpenFiles }
+        guard documents.count < 100 || replaced != nil else { throw FileEditorError.tooManyOpenFiles }
         if !asText, let kind = FilePreviewKind(path: normalizedPath) { try openPreview(normalizedPath, kind: kind); show(); return }
         let opened: (text: String, format: Format, fingerprint: String)
         do { opened = try readText(normalizedPath) }
@@ -466,13 +491,23 @@ final class EditorWorkspace: ObservableObject {
 
     /// Only paths and caret/scroll state are persisted. Unsaved text stays in this in-memory workspace.
     func sessionState() -> [EditorTabState] {
-        documents.prefix(100).map { document in
+        documents.filter { !previewTabs.values.contains($0.id) }.prefix(100).map { document in
             var state = tabStates[document.id] ?? EditorTabState(path: document.path)
             let range = EditorTextPosition.clamp(NSRange(location: state.selectionLocation, length: state.selectionLength), in: document.text)
             state.selectionLocation = range.location; state.selectionLength = range.length
             state.scrollOffset = state.scrollOffset.isFinite ? max(0, state.scrollOffset) : 0
             return state
         }
+    }
+
+    var sessionColumns: PaneColumns {
+        var saved = columns
+        for path in previewTabs.values { saved.remove(path) }
+        return saved
+    }
+
+    func pinTab(_ id: String) {
+        if let column = previewTabs.first(where: { $0.value == id })?.key { previewTabs[column] = nil }
     }
 
     func restoreSession(tabs: [EditorTabState], selectedPath: String?, columns saved: PaneColumns? = nil) {
@@ -656,6 +691,7 @@ final class EditorWorkspace: ObservableObject {
     func updateText(id: String, text: String) {
         guard let index = documents.firstIndex(where: { $0.id == id }), documents[index].preview == nil,
               documents[index].text != text else { return }
+        pinTab(id)
         documents[index].text = text
     }
 
@@ -673,6 +709,7 @@ final class EditorWorkspace: ObservableObject {
                 text = source.replacingCharacters(in: edit.range, with: edit.replacement)
             }
         }
+        if !edits.isEmpty { pinTab(id) }
         documents[index].text = text
         return documents[index].textRevision
     }
@@ -690,17 +727,40 @@ final class EditorWorkspace: ObservableObject {
     func close(id: String, discard: Bool = false) throws {
         guard let index = documents.firstIndex(where: { $0.id == id }) else { return }
         guard discard || !documents[index].isDirty else { throw FileEditorError.unsavedChanges }
-        documents.remove(at: index)
+        removeDocument(at: index)
+        columns.remove(id)
+    }
+
+    private func removeDocument(at index: Int) {
+        let id = documents.remove(at: index).id
         formats.removeValue(forKey: id)
         tabStates.removeValue(forKey: id)
-        columns.remove(id)
+        diskStamps[id] = nil
+        if externalChanges[id] != nil { externalChanges[id] = nil }
     }
 
     /// Closes the tab in one column. A file still open in another column stays open there, so nothing is asked.
     func closeTab(id: String, in column: UUID?, discard: Bool = false) throws {
+        let source = column ?? columns.activeID
+        guard let document = documents.first(where: { $0.id == id }) else { return }
+        let state = tabStates[id] ?? EditorTabState(path: id)
+        let line = NativeCodeEditor.isMarkdownPath(id) && isReading(column: source)
+            ? readerTopLineByColumn[source]?[id] ?? Self.sourceLine(at: state.selectionLocation, in: document.text)
+            : nil
         if let column, columns.columns.contains(where: { $0.id != column && $0.tabs.contains(id) }) {
             columns.remove(id, from: column)
         } else { try close(id: id, discard: discard) }
+        lastClosedTab = (source, state, line)
+    }
+
+    func reopenLastClosedTab() throws {
+        guard let tab = lastClosedTab else { return }
+        if documents.contains(where: { $0.id == tab.state.path }) {
+            // A split may still hold a live draft and its newer caret.
+            try open(path: tab.state.path, in: tab.column)
+        } else {
+            try restoreLocation(column: tab.column, state: tab.state, readerLine: tab.readerLine)
+        }
     }
     /// Whether closing the tab in this column closes the file (and so may lose unsaved edits).
     func closingClosesFile(_ id: String, in column: UUID?) -> Bool {
@@ -730,9 +790,8 @@ final class EditorWorkspace: ObservableObject {
         let selectedClosed = columns.columns[position].selected.map(ids.contains) ?? false
         var kept = 0
         for document in targets {
-            if !closingClosesFile(document.id, in: columnID) { columns.remove(document.id, from: columnID) }
-            else if document.isDirty { kept += 1 }
-            else { try? close(id: document.id) }
+            if document.isDirty && closingClosesFile(document.id, in: columnID) { kept += 1 }
+            else { try? closeTab(id: document.id, in: columnID) }
         }
         if selectedClosed, scope != .all, columns.index(of: columnID) != nil, documents.contains(where: { $0.id == id }) {
             columns.select(id, in: columnID)

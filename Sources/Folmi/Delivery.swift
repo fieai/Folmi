@@ -25,6 +25,15 @@ struct DeliveryCommand {
     }
 }
 
+/// A preview belongs to one destination and a pair of commits. Replacing either tip invalidates it.
+struct DeliveryRange: Equatable {
+    let root: URL
+    let remote: String
+    let branch: String
+    let head: String
+    let target: String?
+}
+
 struct DeliveryPlan {
     let id = UUID()
     let root: URL
@@ -41,8 +50,8 @@ struct DeliveryPlan {
     var baseProblem: String?
     /// Commits on the remote branch that the locked commit is not built on.
     var behind = 0
-    /// Gerrit: the commit message has no Change-Id, so a rebased push opens a new review instead of a new patch set.
-    var missingChangeID = false
+    /// Fetch or the local refresh changed the range shown before the user pressed push.
+    var reviewReason: String?
     /// The ref pushed to, e.g. refs/for/master.
     var target: String { command.arguments.last?.split(separator: ":", maxSplits: 1).last.map(String.init) ?? "" }
     var rebaseNeeded: Bool { behind > 0 && base != nil }

@@ -8,13 +8,19 @@ import FolmiCore
 struct DeliverySheet: View {
     @Bindable var model: FolmiModel
     @Environment(\.dismiss) private var dismiss
+    @State private var shownRange: DeliveryRange?
+    @State private var preview: TransferPreview?
+    @State private var previewProblem: String?
+    @State private var formHeight: CGFloat = 440
+
+    private var waitingForPreview: Bool {
+        model.deliveryKind != .script && (model.deliveryRange == nil || shownRange != model.deliveryRange)
+    }
 
     private var explanation: String {
-        let remote = model.deliveryRemote.isEmpty ? "远程" : model.deliveryRemote
-        let branch = model.deliveryBranch.isEmpty ? "分支" : model.deliveryBranch
         switch model.deliveryKind {
-        case .push: return "执行 git push \(remote) <当前提交>:refs/heads/\(branch)，把当前提交推到这个分支。"
-        case .gerrit: return "执行 git push \(remote) <当前提交>:refs/for/\(branch)，在 Gerrit 上创建或更新评审。"
+        case .push: return "更新目标分支。暂存区和工作区的改动不会随这次推送发出。"
+        case .gerrit: return "在 Gerrit 上创建或更新评审，目标分支保持原样。"
         case .script: return "运行你指定的脚本（比如团队的发布脚本），参数原样传入，不经过 shell。"
         }
     }
@@ -27,6 +33,9 @@ struct DeliverySheet: View {
     }
     /// The main button: after a plan stopped on a moved target it says what the next click does.
     private var buttonTitle: String {
+        if model.deliveryPlan?.reviewReason != nil, model.deliveryPlan?.rebaseNeeded != true {
+            return "确认" + runTitle
+        }
         guard model.deliveryKind != .script, model.canDeliver, model.deliveryPlan?.rebaseNeeded == true else { return runTitle }
         return (model.deliveryRebaseFirst ? "变基并" : "直接") + runTitle
     }
@@ -37,7 +46,7 @@ struct DeliverySheet: View {
     private var placeholder: String {
         if model.deliveryKind == .script { return "点「预览命令」：锁定当前提交，并在这里列出命令。这一步什么都不会执行。" }
         let command = (try? model.makeDelivery())?.display ?? "填好远程和分支后，这里显示要执行的命令。"
-        return command + "\n\n点「\(runTitle)」时先锁定当前提交、取回远端的\(model.deliveryBranch.isEmpty ? "目标分支" : " \(model.deliveryBranch) ")，再推送；远端有你没有的新提交时会停下来，让你选择先变基还是直接推。"
+        return command + "\n\n清单基于本地记录。点「\(runTitle)」时会取回目标分支，范围变化会停下来让你核对。"
     }
 
     var body: some View {
@@ -64,10 +73,38 @@ struct DeliverySheet: View {
         // Another remote has other branches; switching to a review fills its default branch if none is set.
         .onChange(of: model.deliveryRemote) { _, _ in Task { await model.loadDeliveryTargets() } }
         .onChange(of: model.deliveryKind) { _, _ in Task { await model.loadDeliveryTargets() } }
+        .task(id: model.deliveryRange) {
+            let range = model.deliveryRange
+            shownRange = nil; preview = nil; previewProblem = nil
+            guard let range, let repository = model.repository else { return }
+            do {
+                // Typing a branch name should not walk the history for each prefix.
+                if range.target == nil { try await Task.sleep(for: .milliseconds(150)) }
+                let result = try await repository.outgoingPreview(head: range.head, target: range.target)
+                guard !Task.isCancelled, model.deliveryRange == range else { return }
+                preview = result
+            } catch {
+                guard !Task.isCancelled, model.deliveryRange == range else { return }
+                previewProblem = error.localizedDescription
+            }
+            shownRange = range
+        }
     }
 
     private var pushControls: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 12) {
+            ScrollView {
+                pushForm.padding(.horizontal, 3)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded(.up) } action: { formHeight = $0 }
+            }
+            .frame(height: min(formHeight, 620, (NSScreen.main?.visibleFrame.height ?? 850) - 170))
+            Divider()
+            actions
+        }
+    }
+
+    private var pushForm: some View {
+        VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("推送到远端").themedFont(.title3.weight(.semibold), points: 15)
@@ -126,14 +163,10 @@ struct DeliverySheet: View {
                                 .help("选择 \(model.deliveryRemote) 上已有的分支（来自最近一次取回）；也可以直接输入新分支名")
                                 .accessibilityLabel("选择远端分支")
                         }
-                        if !model.deliveryBranch.isEmpty, !model.deliveryRemoteBranches.isEmpty,
-                           !model.deliveryRemoteBranches.contains(model.deliveryBranch.trimmingCharacters(in: .whitespaces)) {
-                            Text(model.deliveryKind == .gerrit ? "\(model.deliveryRemote) 上没有这个分支，Gerrit 会拒绝评审" : "\(model.deliveryRemote) 上没有这个分支，推送会新建它")
-                                .themedFont(.caption, points: 10).foregroundStyle(ThemeColor(token: .modified))
-                        }
                     }
                 }
                 .disabled(model.busy)
+                outgoing
             }
 
             VStack(alignment: .leading, spacing: 8) {
@@ -174,10 +207,6 @@ struct DeliverySheet: View {
                                 .themedFont(.caption, points: 10).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                         .disabled(model.busy)
-                    }
-                    if model.deliveryPlan?.missingChangeID == true {
-                        Label("这个提交的说明里没有 Change-Id，Gerrit 会把每次推送当成新评审。装上 Gerrit 的 commit-msg 钩子后再提交一次。", systemImage: "exclamationmark.circle")
-                            .themedFont(.caption, points: 10).foregroundStyle(ThemeColor(token: .modified)).fixedSize(horizontal: false, vertical: true)
                     }
                     Text("只执行这一份计划。评审、CI、合并与部署需分别确认。").themedFont(.caption, points: 10).foregroundStyle(.secondary)
                 }
@@ -231,29 +260,57 @@ struct DeliverySheet: View {
                 .padding(.top, 6)
             }
             .themedFont(.caption, points: 10).disabled(model.busy)
+        }
+    }
 
-            Divider()
-            HStack {
-                Spacer()
-                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction).disabled(model.busy)
-                if model.deliveryKind == .script {
-                    BusyButton("预览命令", busy: model.busy, action: model.preflightDelivery).disabled(model.busy)
-                        .help("锁定当前提交并列出命令，不执行")
+    @ViewBuilder private var outgoing: some View {
+        if let reason = model.deliveryPlan?.reviewReason {
+            Label(reason, systemImage: "exclamationmark.circle")
+                .themedFont(.subheadline, points: 12).foregroundStyle(ThemeColor(token: .modified))
+        }
+        if let range = model.deliveryRange {
+            if range == shownRange, let preview {
+                let gerrit = model.deliveryKind == .gerrit
+                let destination = range.remote + "/" + range.branch
+                if range.target == nil {
+                    Text(gerrit ? "没有可对照的目标记录，送审前请确认分支存在。" : "没有可对照的目标记录。若远端确实没有此分支，推送将新建它。")
+                        .themedFont(.caption, points: 11).foregroundStyle(ThemeColor(token: .modified))
                 }
-                if let target = model.githubDeliveryTarget, let status = model.githubDeliveryStatus,
-                   model.visibleGitHubDraft == nil, status.pullRequest == nil {
-                    if status.canCreate(branch: target.branch) {
-                        Button(createPRTitle, action: model.pushForGitHubPullRequest)
-                            .disabled(model.busy || model.githubRequests[target] != nil)
-                    } else if case let .unavailable(reason, _) = status.access {
-                        Button(createPRTitle, action: model.pushForGitHubPullRequest).disabled(true).help(reason)
-                    }
-                }
-                BusyButton(model.busy ? (model.deliveryKind == .script ? "正在运行…" : "正在推送…") : buttonTitle, busy: model.busy, action: model.deliver)
-                    .buttonStyle(.folmiProminent)
-                    .disabled(model.busy || (model.deliveryKind == .script && !model.canDeliver))
-                    .help(model.deliveryKind != .script ? "锁定当前提交，取回远端后推送" : model.canDeliver ? "执行上面列出的命令" : "先点「预览命令」")
+                let summary = range.target == nil ? "本地历史 \(preview.count) 个提交"
+                    : (preview.count == 0 ? "没有新增提交" : "\(gerrit ? "待送审" : "待推送") \(preview.count) 个提交")
+                TransferSummary(model: model, preview: preview, title: summary + " · " + destination, gerrit: gerrit)
+            } else if range == shownRange, let previewProblem {
+                Label("无法读取提交清单 · " + previewProblem, systemImage: "exclamationmark.circle")
+                    .themedFont(.caption, points: 11).foregroundStyle(ThemeColor(token: .modified))
+            } else {
+                WaitingLabel(title: "读取提交清单…", waiting: true)
             }
+        } else {
+            Text("选择远程并填写有效的目标分支，查看这次会带上的提交。").foregroundStyle(.secondary)
+        }
+    }
+
+    private var actions: some View {
+        HStack {
+            Spacer()
+            Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction).disabled(model.busy)
+            if model.deliveryKind == .script {
+                BusyButton("预览命令", busy: model.busy, action: model.preflightDelivery).disabled(model.busy)
+                    .help("锁定当前提交并列出命令，不执行")
+            }
+            if let target = model.githubDeliveryTarget, let status = model.githubDeliveryStatus,
+               model.visibleGitHubDraft == nil, status.pullRequest == nil {
+                if status.canCreate(branch: target.branch) {
+                    Button(createPRTitle, action: model.pushForGitHubPullRequest)
+                        .disabled(model.busy || waitingForPreview || model.githubRequests[target] != nil)
+                } else if case let .unavailable(reason, _) = status.access {
+                    Button(createPRTitle, action: model.pushForGitHubPullRequest).disabled(true).help(reason)
+                }
+            }
+            BusyButton(model.busy ? (model.deliveryKind == .script ? "正在运行…" : "正在推送…") : buttonTitle, busy: model.busy, action: model.deliver)
+                .buttonStyle(.folmiProminent)
+                .disabled(model.busy || waitingForPreview || (model.deliveryKind == .script && !model.canDeliver))
+                .help(model.deliveryKind != .script ? "锁定当前提交，取回远端后推送" : model.canDeliver ? "执行上面列出的命令" : "先点「预览命令」")
         }
     }
 }

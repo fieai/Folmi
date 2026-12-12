@@ -5,6 +5,19 @@ import SwiftUI
 
 /// 交付: pushing or running a delivery script, with saved profiles and a preflight check.
 extension FolmiModel {
+    var deliveryRange: DeliveryRange? {
+        let branch = deliveryBranch.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard deliveryKind != .script, let state = snapshot, let head = state.head,
+              state.remotes.contains(deliveryRemote), Self.isValidDeliveryBranch(branch) else { return nil }
+        let target: String?
+        if let plan = deliveryPlan {
+            target = plan.base?.commit
+        } else {
+            target = state.remoteBranches?.first { $0.remote == deliveryRemote && $0.name == branch }?.object
+        }
+        return DeliveryRange(root: state.root, remote: deliveryRemote, branch: branch, head: head, target: target)
+    }
+
     func prepareDelivery() {
         guard !busy, snapshot != nil else { return }
         deliveryPlan = nil; showDelivery = true
@@ -152,12 +165,14 @@ extension FolmiModel {
             guard let target = githubDeliveryTarget, githubDeliveryStatus?.canCreate(branch: target.branch) == true,
                   githubRequests[target] == nil else { return }
         }
-        if deliveryKind == .script || (deliveryPlan?.rebaseNeeded == true && canDeliver) {
+        if deliveryKind == .script || (canDeliver && (deliveryPlan?.rebaseNeeded == true || deliveryPlan?.reviewReason != nil)) {
             runDelivery(createPullRequest: createPullRequest)
             return
         }
+        let shown = deliveryRange
         Task {
-            guard let plan = await planDelivery(quiet: true), !plan.rebaseNeeded else { return }
+            guard shown == deliveryRange, let plan = await planDelivery(quiet: true),
+                  !plan.rebaseNeeded, plan.reviewReason == nil else { return }
             runDelivery(createPullRequest: createPullRequest)
         }
     }
@@ -166,26 +181,29 @@ extension FolmiModel {
     func planDelivery(quiet: Bool = false) async -> DeliveryPlan? {
         guard !busy, let repository, let root = repositoryURL else { return nil }
         do { _ = try makeDelivery() } catch { report(error, title: "交付参数无效"); return nil }
-        let signature = formSignature, kind = deliveryKind, remote = deliveryRemote
+        let signature = formSignature, kind = deliveryKind, remote = deliveryRemote, shown = deliveryRange
         busy = true; deliveryPlan = nil
         defer { busy = false }
         do {
             var endpoint: String?
-            var base: (name: String, commit: String)?, baseProblem: String?, behind = 0, missingChangeID = false
+            var base: (name: String, commit: String)?, baseProblem: String?, behind = 0, missingBranch = false
+            var reviewReason: String?
             if kind != .script {
                 let branch = deliveryBranch.trimmingCharacters(in: .whitespacesAndNewlines)
                 _ = try await CommandRunner.git(["check-ref-format", "--branch", branch], at: root, environment: commandEnvironment)
                 endpoint = try await resolveEndpoint(root: root, remote: remote)
                 // Before reading the state: the fetch moves a remote-tracking ref, which is part of the fingerprint.
-                (base, baseProblem) = await fetchTarget(root: root, remote: remote, branch: branch)
+                (base, baseProblem, missingBranch) = await fetchTarget(root: root, remote: remote, branch: branch)
             }
             let current = try await repository.load()
+            guard self.repository === repository else { return nil }
             guard let head = current.head else { throw FolmiFailure(message: "项目还没有提交。") }
             snapshot = current
             if kind != .script {
-                if kind == .gerrit {
-                    let message = try await CommandRunner.git(["log", "-1", "--format=%B", head], at: root, environment: commandEnvironment)
-                    missingChangeID = !message.contains("Change-Id: I")
+                if base == nil && !missingBranch {
+                    reviewReason = "未能确认目标分支，已暂停。请核对远端状态，再决定是否继续推送。"
+                } else if shown?.head != head || shown?.target != base?.commit {
+                    reviewReason = "本地提交或目标分支已变化，已暂停。请核对更新后的清单。"
                 }
                 if let base {
                     behind = Int(try await CommandRunner.git(["rev-list", "--count", "\(head)..\(base.commit)"], at: root, environment: commandEnvironment)
@@ -196,16 +214,17 @@ extension FolmiModel {
             let command = try makeDelivery(head: head, endpoint: endpoint)
             let executableFingerprint = kind == .script ? try ExecutableFingerprint.read(command.executable) : nil
             let plan = DeliveryPlan(root: root, head: head, fingerprint: current.fingerprint, formSignature: signature, kind: kind, endpoint: endpoint, command: command,
-                                    executableFingerprint: executableFingerprint, base: base, baseProblem: baseProblem, behind: behind, missingChangeID: missingChangeID)
+                                    executableFingerprint: executableFingerprint, base: base, baseProblem: baseProblem, behind: behind, reviewReason: reviewReason)
             deliveryPlan = plan
-            if !quiet || plan.rebaseNeeded { record("交付预检通过", "已锁定提交 \(head)；尚未执行命令。") }
+            if let reviewReason { record("推送已暂停", reviewReason) }
+            else if !quiet || plan.rebaseNeeded { record("交付预检通过", "已锁定提交 \(head)；尚未执行命令。") }
             return plan
         } catch { report(error, title: "交付预检失败"); return nil }
     }
 
     /// Fetches just the target branch into its remote-tracking ref, so the plan knows what the remote has now. A branch
-    /// the remote does not have yet, or a fetch that fails, is not an error: the plan says so and pushes as before.
-    func fetchTarget(root: URL, remote: String, branch: String) async -> ((name: String, commit: String)?, String?) {
+    /// the remote does not have yet is distinct from a failed check, which requires another click to proceed.
+    func fetchTarget(root: URL, remote: String, branch: String) async -> (base: (name: String, commit: String)?, problem: String?, missingBranch: Bool) {
         let tracking = "refs/remotes/\(remote)/\(branch)"
         let environment = commandEnvironment
         do {
@@ -214,14 +233,14 @@ extension FolmiModel {
             }.value
         } catch {
             if case let FolmiError.git(_, message) = error, message.contains("couldn't find remote ref") {
-                return (nil, "\(remote) 上还没有 \(branch) 分支")
+                return (nil, "\(remote) 上还没有 \(branch) 分支", true)
             }
-            return (nil, "没能从 \(remote) 取回 \(branch)，没有检查远端是否有新提交")
+            return (nil, "没能从 \(remote) 取回 \(branch)，没有检查远端是否有新提交", false)
         }
         guard let commit = try? await CommandRunner.git(["rev-parse", "--verify", "\(tracking)^{commit}"], at: root, environment: environment) else {
-            return (nil, "没能读到 \(remote)/\(branch)")
+            return (nil, "没能读到 \(remote)/\(branch)", false)
         }
-        return (("\(remote)/\(branch)", commit.trimmingCharacters(in: .whitespacesAndNewlines)), nil)
+        return (("\(remote)/\(branch)", commit.trimmingCharacters(in: .whitespacesAndNewlines)), nil, false)
     }
 
     /// The review links Gerrit prints after a push ("remote:   https://…/c/project/+/123 subject [NEW]").
@@ -293,7 +312,7 @@ extension FolmiModel {
                 if delivered, plan.kind == .gerrit { await watchReview(commit: head, remote: remote, branch: targetBranch, root: plan.root) }
                 if delivered, plan.kind == .push {
                     // Pushing to the pinned URL bypasses Git's update of the named remote's tracking ref.
-                    let (base, problem) = await fetchTarget(root: plan.root, remote: remote, branch: targetBranch)
+                    let (base, problem, _) = await fetchTarget(root: plan.root, remote: remote, branch: targetBranch)
                     if base == nil {
                         let message = "提交已推送，但未能更新本地的 \(remote)/\(targetBranch) 状态。取回远端后会更新。"
                         record("推送后取回失败", problem ?? message, isError: true)

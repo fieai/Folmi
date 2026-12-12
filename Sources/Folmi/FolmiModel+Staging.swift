@@ -7,8 +7,9 @@ import SwiftUI
 extension FolmiModel {
     func selectFile(_ file: FileChange) { selectFiles([file.id]) }
 
-    func selectFiles(_ ids: Set<String>) {
+    func selectFiles(_ ids: Set<String>, in newArea: ChangeArea? = nil, restoringLines: [String: Set<Int>] = [:]) {
         guard !busy else { return }
+        if let newArea, newArea != area { area = newArea }
         prefetchTaskValue?.cancel()
         reviewCommentReveal = nil
         diffSwitchStart = .now; PerfLog.resetBodies()
@@ -18,13 +19,13 @@ extension FolmiModel {
         // Already read (prefetched or seen before): shown in the same update as the selection, one render instead of two.
         let cached = files.compactMap { cachedDiff($0, area: area) }
         if !files.isEmpty, cached.count == files.count {
-            diffRequest = UUID(); diffLoading = false; selectedLines = [:]
+            diffRequest = UUID(); diffLoading = false; selectedLines = restoringLines
             fileDiffs = cached; fileDiff = cached.first
             finishDiffSwitch(detail: "\(cached[0].file.path) cached")
             prefetchNeighbours(of: selectedFileID)
             return
         }
-        queueDiffUpdate()
+        queueDiffUpdate(restoringLines: restoringLines)
     }
 
     /// The review page's current change, mirrored in the change list without leaving the page: the row of the file
@@ -38,13 +39,6 @@ extension FolmiModel {
         fileDiffs = [diff]; fileDiff = diff
     }
 
-    /// Selecting rows in the other group of the change list moves to that area without clearing first.
-    func selectFiles(_ ids: Set<String>, in newArea: ChangeArea) {
-        guard !busy else { return }
-        if newArea != area { area = newArea; scheduleSave() }
-        selectFiles(ids)
-    }
-
     func setArea(_ newArea: ChangeArea) {
         guard !busy else { return }
         reviewCommentReveal = nil
@@ -53,30 +47,34 @@ extension FolmiModel {
         scheduleSave()
     }
 
-    func queueDiffUpdate() {
-        let request = UUID()
+    func queueDiffUpdate(restoringLines: [String: Set<Int>] = [:]) {
+        let request = UUID(), fingerprint = snapshot?.fingerprint
         diffRequest = request
         diffLoading = true
         Task {
             guard diffRequest == request else { return }
-            await updateDiff()
+            await updateDiff(request: request)
+            // The old diff may still be visible during a cache miss. Restore only on the request that replaced it.
+            if !restoringLines.isEmpty, diffRequest == request, !fileDiffs.isEmpty, snapshot?.fingerprint == fingerprint {
+                selectedLines = restoringLines
+            }
         }
     }
 
-    func updateDiff(keepingSelection: Bool = false) async {
+    func updateDiff(keepingSelection: Bool = false, request: UUID = UUID()) async {
         let selectionStart = ContinuousClock.now
         if let start = diffSwitchStart { PerfLog.interval("switch.taskStart", since: start) }
-        let request = UUID(); diffRequest = request
+        diffRequest = request
         defer { if diffRequest == request { diffLoading = false } }
         let previous = keepingSelection
             ? Dictionary(fileDiffs.map { ($0.file.path, $0.rawPatch) }, uniquingKeysWith: { first, _ in first }) : [:]
         // The previous diff stays on screen until the new one is ready (usually from the cache, at once): no blank frame.
         if !keepingSelection { selectedLines = [:] }
-        let candidates = filesInArea
+        let candidates = commitPreviewOrigin == nil ? filesInArea : commitPreviewFiles(in: area)
         var files = selectedFileIDs.isEmpty ? [] : candidates.filter { selectedFileIDs.contains($0.id) }
         if files.isEmpty {
             // An explicitly opened clean file must not silently show another file's diff.
-            if let target = selectedFileID, !candidates.contains(where: { $0.id == target }) {
+            if commitPreviewOrigin == nil, let target = selectedFileID, !candidates.contains(where: { $0.id == target }) {
                 selectedFileIDs = []
                 selectedLines = [:]; fileDiff = nil; fileDiffs = []; return
             }

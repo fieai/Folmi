@@ -117,6 +117,152 @@ final class HistoryTests: XCTestCase {
         try await eventually { model.commitDetail?.id == mainSide.id && model.commitFileDiff?.file.path == "docs/changes.md" }
     }
 
+    @MainActor
+    func testCommandClickOnGraphMarksBothCommits() async throws {
+        let demo = try await DemoRepository.create()
+        let parent = demo.root.deletingLastPathComponent()
+        cleanupURLs.append(parent)
+        let model = FolmiModel(store: WorkspaceStore(url: parent.appendingPathComponent("settings.json")))
+        model.open(demo.root, environment: demo.environment, demo: true)
+        try await eventually { !model.busy && model.snapshot != nil }
+        model.setBranchListHidden(true)
+        model.showContent(.history)
+        try await eventually { !model.historyLoading && model.commitFileDiff != nil }
+        let head = try XCTUnwrap(model.selectedCommitID)
+        let second = try XCTUnwrap(model.history.dropFirst().first?.id)
+        let host = NSHostingView(rootView: HistoryView(model: model))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 980, height: 740), styleMask: [.titled],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        try await Task.sleep(for: .milliseconds(350))
+
+        // The second graph row below the header, search field and comparison bar.
+        let point = NSPoint(x: 490, y: host.bounds.height - 91 - HistoryGraphMetrics.rowHeight * 1.5)
+        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: .command,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+        }
+        NSApp.postEvent(try event(.leftMouseDown), atStart: false)
+        NSApp.postEvent(try event(.leftMouseUp), atStart: false)
+        while let mouse = NSApp.nextEvent(matching: [.leftMouseDown, .leftMouseUp], until: Date(), inMode: .default, dequeue: true) {
+            if mouse.windowNumber == window.windowNumber { NSApp.sendEvent(mouse) }
+        }
+        try await eventually { model.compareBaseID != nil }
+        XCTAssertEqual(model.selectedCommitID, head)
+        XCTAssertEqual(model.compareBaseID, second)
+    }
+
+    @MainActor
+    func testGraphCommandSelectionAndLocalComparisonsFollowTheSelectedCommit() async throws {
+        let demo = try await DemoRepository.create()
+        let parent = demo.root.deletingLastPathComponent()
+        cleanupURLs.append(parent)
+        let model = FolmiModel(store: WorkspaceStore(url: parent.appendingPathComponent("settings.json")))
+        model.open(demo.root, environment: demo.environment, demo: true)
+        try await eventually { !model.busy && model.snapshot != nil }
+        model.showContent(.history)
+        try await eventually { !model.historyLoading && model.commitFileDiff != nil }
+        let head = try XCTUnwrap(model.snapshot?.head)
+        let first = try XCTUnwrap(model.history.last?.id)
+        let fingerprint = model.snapshot?.fingerprint
+
+        await model.selectHistoryRow(first, extending: true)
+        XCTAssertEqual(model.compareBaseID, first)
+        XCTAssertEqual(model.selectedCommitID, head)
+        XCTAssertEqual(model.commitDetail?.files.map(\.status), ["A", "A"])
+        await model.compareHistory(base: head, selected: first)
+        XCTAssertEqual(model.commitDetail?.files.map(\.status), ["D", "D"])
+        await model.selectHistoryRow(head, extending: true)
+        XCTAssertNil(model.compareBaseID)
+        XCTAssertEqual(model.selectedCommitID, first)
+        await model.selectHistoryRow(head, extending: true)
+        XCTAssertEqual(model.compareBaseID, first)
+        XCTAssertEqual(model.selectedCommitID, head)
+
+        await model.compareHistoryWithLocal(.staged)
+        XCTAssertNil(model.compareBaseID)
+        XCTAssertEqual(model.commitDetail?.files.map(\.path), ["README.md"])
+        XCTAssertTrue(model.commitFileDiff?.rawPatch.contains("这一行已经暂存") == true)
+        XCTAssertFalse(model.commitFileDiff?.rawPatch.contains("仍在工作区") == true)
+        await model.compareHistoryWithLocal(.working)
+        XCTAssertEqual(model.commitFileDiff?.file.path, "README.md")
+        XCTAssertTrue(model.commitFileDiff?.rawPatch.contains("仍在工作区") == true)
+        XCTAssertTrue(model.cachedCommitPaths(head).isEmpty)
+        let detail = try XCTUnwrap(model.commitDetail)
+        let scope = HistoryDiffScope(commit: head, base: nil, local: detail.localComparison)
+        let note = try XCTUnwrap(detail.files.first { $0.path == "Notes.txt" })
+        let diff = try await scope.diff(note, in: XCTUnwrap(model.repository))
+        XCTAssertTrue(diff.rawPatch.contains("尚未跟踪的笔记"))
+        XCTAssertEqual(model.snapshot?.fingerprint, fingerprint)
+
+        await model.selectHistoryRow(first, extending: false)
+        XCTAssertEqual(model.commitDetail?.localComparison?.area, .working)
+        XCTAssertTrue(model.commitDetail?.files.contains { $0.path == "docs/changes.md" } == true)
+        try "new saved version\n".write(to: demo.root.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        model.refreshInBackground(worktreeOnly: true)
+        try await eventually { model.commitFileDiff?.rawPatch.contains("+new saved version") == true }
+        XCTAssertNotEqual(model.commitDetail?.localComparison?.fingerprint, fingerprint)
+        await model.compareHistoryWithLocal(.working)
+        XCTAssertNil(model.historyLocalArea)
+        XCTAssertEqual(model.commitDetail?.message, "建立演示基线")
+    }
+
+    @MainActor
+    func testJournalUsesTheTrackedBranchAndOpensTheExactCommitWithoutChangingFiles() async throws {
+        let demo = try await DemoRepository.create(remoteUpdates: true)
+        let parent = demo.root.deletingLastPathComponent()
+        cleanupURLs.append(parent)
+        func git(_ args: [String]) async throws -> String {
+            try await CommandRunner.git(args, at: demo.root, environment: demo.environment).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let repository = GitRepository(url: demo.root, environment: demo.environment)
+        let synced = try await repository.load()
+        XCTAssertNil(UpstreamRange(synced))
+        _ = try await git(["fetch", "demo"])
+        _ = try await git(["commit", "-qm", "更新说明"])
+        _ = try await git(["add", "Notes.txt"])
+        _ = try await git(["commit", "-qm", "加入笔记"])
+        _ = try await git(["commit", "-qam", "调整问候语"])
+        // Already on a different remote branch. All three are still missing from demo/main.
+        _ = try await git(["update-ref", "refs/remotes/demo/backup", "HEAD"])
+        let before = try await git(["status", "--short", "--branch"])
+        let model = FolmiModel(store: WorkspaceStore(url: parent.appendingPathComponent("settings.json")))
+        model.open(demo.root, environment: demo.environment, demo: true)
+        try await eventually { !model.busy && model.snapshot != nil }
+        let snapshot = try XCTUnwrap(model.snapshot)
+        let range = try XCTUnwrap(UpstreamRange(snapshot))
+        XCTAssertEqual(snapshot.unpushed, 0)
+        XCTAssertEqual(range.ahead, 3)
+        XCTAssertEqual(range.behind, 1)
+        let incoming = try await range.commits(.upstream, in: repository)
+        let outgoing = try await range.commits(.local, in: repository)
+        XCTAssertEqual(incoming.map(\.subject), ["添加团队约定"])
+        XCTAssertEqual(outgoing.map(\.subject), ["调整问候语", "加入笔记"])
+        model.historyPath = "README.md"
+        model.historySearch = "无匹配"
+        model.historyLocalArea = .working
+        model.showTransferHistory(.local, commit: try XCTUnwrap(outgoing.last?.id))
+        try await eventually { !model.historyLoading && model.commitFileDiff?.file.path == "Notes.txt" }
+        XCTAssertEqual(model.content, .history)
+        XCTAssertEqual(model.historyComparison?.side, .local)
+        XCTAssertNil(model.historyPath)
+        XCTAssertNil(model.historySearch)
+        XCTAssertNil(model.historyLocalArea)
+        XCTAssertEqual(model.history.count, 3)
+        model.showTransferHistory(.local, commit: range.head)
+        try await eventually { !model.historyLoading && model.commitDetail?.id == range.head }
+        model.showTransferHistory(.upstream, commit: range.remoteHead)
+        try await eventually { !model.historyLoading && model.commitFileDiff?.file.path == "docs/team.md" }
+        XCTAssertEqual(model.historyComparison?.side, .upstream)
+        XCTAssertEqual(model.history.map(\.id), [range.remoteHead])
+        let after = try await git(["status", "--short", "--branch"])
+        XCTAssertEqual(before, after)
+    }
+
     func testRefLabelsMergeASyncedUpstreamAndKnowLocalBranchesWithSlashes() {
         let overview = BranchOverview(refs: [
             .init(ref: "refs/heads/main", kind: .local, branch: "main", commit: "a", upstream: "refs/remotes/origin/main", ahead: 0, behind: 0),

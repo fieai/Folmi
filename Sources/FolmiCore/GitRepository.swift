@@ -427,7 +427,7 @@ public actor GitRepository {
                         notice: notice, versions: Self.versions(of: actual, area: area)).bound(to: snapshotFingerprint)
     }
 
-    private static func diffArguments(_ area: ChangeArea) -> [String] {
+    static func diffArguments(_ area: ChangeArea) -> [String] {
         ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--full-index", "--unified=3"]
             + (area == .staged ? ["--cached"] : [])
     }
@@ -857,8 +857,11 @@ public actor GitRepository {
     }
 
     static func commitFiles(base: String, target: String, git: GitProcess) throws -> [CommitFileChange] {
-        let records = try git.run(["diff-tree", "-r", "-z", "--no-renames", "--name-status", base, target]).text
-            .components(separatedBy: "\0")
+        try parseChangedFiles(git.run(["diff-tree", "-r", "-z", "--no-renames", "--name-status", base, target]).text)
+    }
+
+    static func parseChangedFiles(_ output: String) -> [CommitFileChange] {
+        let records = output.components(separatedBy: "\0")
         var files: [CommitFileChange] = []
         var index = 0
         while index + 1 < records.count {
@@ -879,6 +882,7 @@ public actor GitRepository {
     }
 
     public func commitDiff(_ detail: CommitDetail, file: CommitFileChange) async throws -> FileDiff {
+        if let local = detail.localComparison { return try await compareDiff(base: detail.id, local: local, file: file) }
         guard let base = detail.comparisonBase else { return try await commitDiff(detail.id, file: file) }
         return try await read { git in
             try Self.readOnlyDiff(base: base, target: detail.id, file: file, git: git, comparesCommits: detail.comparesCommits)
@@ -886,21 +890,25 @@ public actor GitRepository {
     }
 
     static func readOnlyDiff(base: String, target: String, file: CommitFileChange, git: GitProcess, comparesCommits: Bool = false) throws -> FileDiff {
-        let bytes = try git.run(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--full-index",
-                                 "--unified=3", base, target, "--", file.path]).stdout
-        let change = FileChange(path: file.path, indexCode: file.status, worktreeCode: ".")
+        let bytes = try git.run(diffArguments(.working) + [base, target, "--", file.path]).stdout
         let key = base + "\0" + target + "\0" + file.path
+        let versions = FileVersions(old: file.status == "A" && !comparesCommits ? nil : .object(base + ":" + file.path),
+                                    new: file.status == "D" && !comparesCommits ? nil : .object(target + ":" + file.path))
+        return readOnlyDiff(bytes: bytes, file: file, area: .staged, key: key, versions: versions)
+    }
+
+    static func readOnlyDiff(bytes: Data, file: CommitFileChange, area: ChangeArea, key: String, versions: FileVersions) -> FileDiff {
+        let change = FileChange(path: file.path, indexCode: area == .staged ? file.status : ".",
+                                worktreeCode: area == .working ? file.status : ".")
         guard let raw = UTF8Text.decode(bytes) else {
-            return FileDiff(file: change, area: .staged, rawPatch: "", hunks: [], fingerprint: key,
-                            isPartialSupported: false, notice: "差异包含非 UTF-8 文本，无法显示。")
+            return FileDiff(file: change, area: area, rawPatch: "", hunks: [], fingerprint: key,
+                            isPartialSupported: false, notice: "差异包含非 UTF-8 文本，无法显示。", versions: versions)
         }
         let hunks = Patch.hunks(raw)
         let notice: String? = raw.contains("Binary files ") || raw.contains("GIT binary patch") ? "二进制文件，无法显示文本差异。"
             : (hunks.isEmpty ? "没有文本差异（可能只是文件模式变化）。" : nil)
-        return FileDiff(file: change, area: .staged, rawPatch: raw, hunks: hunks, fingerprint: key,
-                        isPartialSupported: false, notice: notice,
-                        versions: FileVersions(old: file.status == "A" && !comparesCommits ? nil : .object(base + ":" + file.path),
-                                               new: file.status == "D" && !comparesCommits ? nil : .object(target + ":" + file.path)))
+        return FileDiff(file: change, area: area, rawPatch: raw, hunks: hunks, fingerprint: key,
+                        isPartialSupported: false, notice: notice, versions: versions)
     }
 
     nonisolated func verifiedCommit(_ id: String, git: GitProcess) throws -> String {

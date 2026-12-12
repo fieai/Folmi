@@ -141,12 +141,19 @@ public struct CommitFileChange: Identifiable, Hashable, Sendable {
     public let path: String
     /// A, M, D, T…
     public let status: String
+    /// A path missing from the index needs a disk comparison even when it existed in the base commit.
+    var untracked = false
     public var id: String { path }
     public init(path: String, status: String) { self.path = path; self.status = status }
 }
 
 /// A commit's full message and changed files.
 public struct CommitDetail: Identifiable, Sendable, Equatable {
+    public struct LocalComparison: Sendable, Hashable {
+        public let area: ChangeArea
+        public let fingerprint: String
+    }
+
     public let id: String
     public let message: String
     public let committer: String
@@ -154,6 +161,7 @@ public struct CommitDetail: Identifiable, Sendable, Equatable {
     public let files: [CommitFileChange]
     var comparisonBase: String?
     var comparesCommits = false
+    public internal(set) var localComparison: LocalComparison?
     public init(id: String, message: String, committer: String, committerDate: Date, files: [CommitFileChange]) {
         self.id = id; self.message = message; self.committer = committer; self.committerDate = committerDate; self.files = files
     }

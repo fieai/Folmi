@@ -313,6 +313,7 @@ struct ProjectFileTreeView: View {
     let changedPaths: Set<String>
     let busy: Bool
     let onOpen: (String) -> Void
+    var onPreview: ((String) -> Void)?
     /// Status letter per changed path (M, A, D, ?).
     var changeCodes: [String: String] = [:]
     /// Task boxes of Markdown files that have any.
@@ -393,8 +394,33 @@ struct ProjectFileTreeView: View {
 
     var body: some View {
         let _ = PerfLog.body("ProjectFileTreeView")
+        ScrollViewReader { proxy in
+            tree.onKeyPress(keys: [.upArrow, .downArrow]) { press in
+                guard !busy, let onPreview, press.modifiers.isDisjoint(with: [.command, .option, .control, .shift]),
+                      let path = Self.adjacentFile(in: visibleRows.compactMap(\.node), from: selection ?? selectedPath,
+                                                   forward: press.key == .downArrow) else { return .ignored }
+                hovered = nil
+                selection = path
+                onPreview(path)
+                proxy.scrollTo(path)
+                return .handled
+            }
+        }
+    }
+
+    static func adjacentFile(in rows: [ProjectFileNode], from selection: String?, forward: Bool) -> String? {
+        let current = rows.firstIndex { $0.path == selection }
+        var index = current ?? (forward ? -1 : rows.count)
+        while true {
+            index += forward ? 1 : -1
+            guard rows.indices.contains(index) else { return nil }
+            if !rows[index].isDirectory { return rows[index].path }
+        }
+    }
+
+    private var tree: some View {
         let folderCodes = Self.folderCodes(changedPaths, codes: changeCodes)
-        ScrollView {
+        return ScrollView {
             LazyVStack(alignment: .leading, spacing: 1) {
                 ForEach(visibleRows) { row in
                     if let node = row.node {
@@ -406,12 +432,16 @@ struct ProjectFileTreeView: View {
                                        onPress: {
                                            focused = true
                                            selection = node.path
-                                           if node.isDirectory { toggle(node) } else { onOpen(node.path) }
+                                           if node.isDirectory { toggle(node) } else { (onPreview ?? onOpen)(node.path) }
                                        },
                                        onHover: { inside in
                                            if inside { hovered = node.isDirectory ? nil : node.path } else if hovered == node.path { hovered = nil }
                                        })
                         .equatable()
+                        .simultaneousGesture(TapGesture(count: 2).onEnded {
+                            if !busy, !node.isDirectory, onPreview != nil { onOpen(node.path) }
+                        })
+                        .id(node.path)
                         .contextMenu { menu(node, changed: changed) }
                         .transition(.disclosureRow)
                     } else {
@@ -436,7 +466,7 @@ struct ProjectFileTreeView: View {
         .focusable().focusEffectDisabled().focused($focused)
         // Space: Quick Look of the file under the pointer, else the open one (like Finder).
         .onKeyPress(.space) {
-            guard let root, let path = hovered ?? selectedPath else { return .ignored }
+            guard let root, let path = hovered ?? selection ?? selectedPath else { return .ignored }
             QuickLookPreview.shared.toggle(root.appendingPathComponent(path))
             return .handled
         }

@@ -26,7 +26,15 @@ final class FolmiModel {
         didSet {
             changeAreas = nil
             changeIndicators = nil
-            if snapshot?.fingerprint != oldValue?.fingerprint { editorWorkspace?.indexRevision &+= 1 }
+            if snapshot?.fingerprint != oldValue?.fingerprint {
+                editorWorkspace?.indexRevision &+= 1
+                // A file read started on the old index must not replace the next local comparison.
+                if historyLocalArea != nil {
+                    commitRequest = UUID()
+                    commitDetail = nil
+                    commitFileDiff = nil
+                }
+            }
             if hasSnapshot != (snapshot != nil) { hasSnapshot = snapshot != nil }
             if snapshot?.fingerprint != oldValue?.fingerprint || snapshot?.branch != oldValue?.branch { schedulePublishShared() }
             if snapshot?.head != oldValue?.head || snapshot?.ahead != oldValue?.ahead ||
@@ -65,7 +73,8 @@ final class FolmiModel {
     var missingProjectPath: String?
     /// A folder just picked that is not a Git repository; the alert offers to pick another one.
     var notRepositoryPath: String?
-    var showCommitComposer = false
+    var showCommitComposer = false { didSet { if !showCommitComposer { commitPreviewOrigin = nil } } }
+    var commitPreviewOrigin: CommitPreviewOrigin?
     var activity: [ActivityEntry] = []
     var isDemo = false
     var showDelivery = false { didSet { if !showDelivery { resumeFetchStatusRead() } } }
@@ -165,7 +174,8 @@ final class FolmiModel {
     @ObservationIgnored var learningFileTypes: (root: URL, fingerprint: String, hasCallMapFiles: Bool)?
     /// Size and date of each project's comment-replies.jsonl when last read.
     @ObservationIgnored var commentReplyStamps: [String: String?] = [:]
-    var content: FolmiContent = .diff
+    // Explicit navigation, even to the current 差异 tab, leaves the read-only commit preview.
+    var content: FolmiContent = .diff { didSet { if commitPreviewOrigin != nil { commitPreviewOrigin = nil } } }
     /// Open tasks in every project's ideas/ (IdeaTasks.swift); nil until first read.
     var ideaTasks: [ProjectTask]?
     @ObservationIgnored var ideaTasksTask: Task<Void, Never>?
@@ -212,6 +222,8 @@ final class FolmiModel {
     var commitFileDiff: FileDiff?
     /// Set while comparing two commits: the detail then lists base → selected instead of selected against its parent.
     var compareBaseID: String?
+    /// With a local destination the graph selection is the starting commit.
+    var historyLocalArea: ChangeArea?
     /// What the selected commit allows (reword, revert, cherry-pick).
     var selectedCommitAbilities: GitRepository.CommitAbilities?
     /// A rollback waiting for the user to pick how (keep the changes staged, or put the files back too).
@@ -261,7 +273,7 @@ final class FolmiModel {
     /// Line authors per open file, valid while HEAD stays the commit they were read at.
     @ObservationIgnored var blameCache: [String: FileBlame] = [:]
     var markdownDiffRendered = true { didSet { scheduleSave() } }
-    var diffLayout: DiffLayout = .sideBySide { didSet { scheduleSave() } }
+    var diffLayout: DiffLayout = .automatic { didSet { scheduleSave() } }
     var foldWhitespace = false { didSet { scheduleSave() } }
     var companionMotion = true { didSet { scheduleSave() } }
     /// Taken by `InboxPanel` at launch and when changed in settings, never here: test models must not grab it.
@@ -474,7 +486,7 @@ final class FolmiModel {
             glassSurfaces = preferences.glassSurfaces
             editorLineBlame = preferences.editorLineBlame
             markdownDiffRendered = preferences.markdownDiffRendered
-            diffLayout = preferences.diffLayout ?? (preferences.unifiedDiff ? .unified : .sideBySide)
+            diffLayout = preferences.diffLayout ?? (preferences.unifiedDiff ? .unified : .automatic)
             foldWhitespace = preferences.foldWhitespace
             companionMotion = preferences.companionMotion
             ideaHotKey = preferences.ideaHotKey
@@ -807,7 +819,7 @@ final class FolmiModel {
         refPrompt = nil; branchSwitchPrompt = nil; discardPrompt = nil
         stashRequest = UUID(); stashEntries = []; stashPlans = [:]
         showCommitComposer = false
-        selectedCommitID = nil; commitDetail = nil; selectedCommitFile = nil; commitFileDiff = nil; compareBaseID = nil
+        selectedCommitID = nil; commitDetail = nil; selectedCommitFile = nil; commitFileDiff = nil; compareBaseID = nil; historyLocalArea = nil
         loadReviewLedger(); syncUndoLabels()
         commitSuggestion = .idle; suggestionKey = nil; autoDraft = nil
         // Back where it was: the page and the selected change of last time.
@@ -968,8 +980,13 @@ final class FolmiModel {
             await updateDiff(keepingSelection: true)
             PerfLog.uiPhase(trace, "selectedDiff", since: selectedDiffStarted)
             if content == .allChanges { await loadAllChanges() }
-            if content == .history,
-               next.head != current.head || next.branches != current.branches || next.remoteBranches != current.remoteBranches { await loadHistory() }
+            if content == .history {
+                if next.head != current.head || next.branches != current.branches || next.remoteBranches != current.remoteBranches {
+                    await loadHistory()
+                } else if historyLocalArea != nil, next.fingerprint != current.fingerprint, let id = selectedCommitID {
+                    await selectCommit(id, debounce: false)
+                }
+            }
             await relocateReviewComments()
             if pathsChanged { await refreshProjectTree() }
             if content == .allChanges, trace != nil { PerfLog.uiFrame("allChanges.refreshFrame") }
@@ -1047,17 +1064,26 @@ final class FolmiModel {
     /// The editor gutter's "暂存这段": the new index content was built from the index version the gutter compared against.
     func stageEditorChange(base: IndexBase, data: Data) {
         guard let repository else { return }
-        mutateUndoable("暂存编辑器中的改动段", capture: { try await repository.captureIndex([base.path]) }) {
-            try await repository.replaceIndexFile(path: base.path, data: data, expectedObject: base.object)
-            return base.path
+        let path = base.path, added = KeyBox()
+        mutateUndoable("暂存编辑器中的改动段", capture: { try await repository.captureIndex([path]) },
+                       succeeded: { [weak self] in self?.markStaged(added.keys) }) { [weak self] in
+            // The gutter follows the index blob, which can be newer than the change list.
+            let before = await self?.readStagedLineKeys(paths: [path])
+            try await repository.replaceIndexFile(path: path, data: data, expectedObject: base.object)
+            if let before, let after = await self?.readStagedLineKeys(paths: [path]) {
+                added.keys = after.subtracting(before)
+            }
+            return path
         }
     }
-    func editPath(_ path: String) {
+    func editPath(_ path: String) { openEditorPath(path, temporary: false) }
+    func previewPath(_ path: String) { openEditorPath(path, temporary: true) }
+    private func openEditorPath(_ path: String, temporary: Bool) {
         guard !busy, let editorWorkspace else { return }
         let start = ContinuousClock.now
         defer { PerfLog.spend("model.editPath", since: start) }
         do {
-            try editorWorkspace.open(path: path)
+            try editorWorkspace.open(path: path, temporary: temporary)
             content = .editor
             targetDiff(path: path)
         } catch { report(error, title: "打开文件失败") }
@@ -1249,6 +1275,7 @@ final class FolmiModel {
                 } else {
                     self?.pushUndo("\(title) \(head.prefix(7)) \(subject.prefix(30))", .head(restore: before, current: head, branch: branch))
                 }
+                self?.commitPreviewOrigin = nil
                 self?.lastCommit = CommitToast(id: head, subject: subject)
             }
             return head

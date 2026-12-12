@@ -45,6 +45,69 @@ final class EditorSessionTests: XCTestCase {
         XCTAssertFalse(restored.hasUnsavedChanges)
     }
 
+    func testTreePreviewsReuseOneTabAndRestoreOnlyPinnedFiles() throws {
+        for file in ["a.txt", "b.txt", "c.png"] { try write(file, file) }
+        let workspace = EditorWorkspace(root: root)
+        try workspace.open(path: "a.txt")
+        try workspace.open(path: "b.txt", temporary: true)
+        XCTAssertThrowsError(try workspace.open(path: "missing.txt", temporary: true))
+        XCTAssertEqual(workspace.selectedDocumentID, "b.txt")
+        try workspace.open(path: "c.png", temporary: true)
+        XCTAssertEqual(workspace.columns.active.tabs, ["a.txt", "c.png"])
+        XCTAssertNil(workspace.tabStates["b.txt"])
+        XCTAssertNotNil(workspace.selectedDocument?.preview)
+        XCTAssertEqual(workspace.sessionState().map(\.path), ["a.txt"])
+        XCTAssertEqual(workspace.sessionColumns.selected, "a.txt")
+        try workspace.open(path: "a.txt", temporary: true)
+        XCTAssertEqual(workspace.sessionState().map(\.path), ["a.txt"], "An open file stays pinned")
+        try workspace.open(path: "c.png")
+        try workspace.open(path: "b.txt", temporary: true)
+        XCTAssertEqual(workspace.columns.active.tabs, ["a.txt", "c.png", "b.txt"])
+        workspace.pinTab("b.txt")
+        XCTAssertEqual(workspace.sessionState().map(\.path), ["a.txt", "c.png", "b.txt"])
+    }
+
+    func testFirstEditPinsPreviewAcrossUndoAndProtectsUnsavedDrafts() throws {
+        for file in ["a.txt", "b.txt", "c.txt"] { try write(file, file) }
+        let workspace = EditorWorkspace(root: root)
+        try workspace.open(path: "a.txt", temporary: true)
+        workspace.updateText(id: "a.txt", text: "draft")
+        try workspace.open(path: "b.txt", temporary: true)
+        let revision = try XCTUnwrap(workspace.selectedDocument?.textRevision)
+        let edit = EditorTextEdit(range: NSRange(location: 0, length: 1), replacement: "B")
+        XCTAssertNotNil(workspace.updateText(id: "b.txt", from: revision, edits: [edit]))
+        XCTAssertTrue(workspace.previewTabs.isEmpty)
+        workspace.updateText(id: "b.txt", text: "b.txt")
+        try workspace.open(path: "a.txt", temporary: true)
+        XCTAssertEqual(workspace.selectedDocument?.text, "draft")
+        try workspace.open(path: "c.txt", temporary: true)
+        XCTAssertEqual(workspace.sessionState().map(\.path), ["a.txt", "b.txt"])
+        XCTAssertEqual(workspace.documents.first?.text, "draft")
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("a.txt")), "a.txt")
+    }
+
+    func testReopenUsesLastExplicitCloseAndReadsDiskInsteadOfDiscardedText() throws {
+        for file in ["a.txt", "b.txt", "c.txt"] { try write(file, file) }
+        let workspace = EditorWorkspace(root: root)
+        try workspace.open(path: "a.txt")
+        workspace.updateText(id: "a.txt", text: "discarded draft")
+        workspace.updateEditorState(id: "a.txt", selection: NSRange(location: 2, length: 0), scrollOffset: 12)
+        XCTAssertThrowsError(try workspace.closeTab(id: "a.txt", in: nil))
+        XCTAssertNil(workspace.lastClosedPath)
+        try workspace.closeTab(id: "a.txt", in: nil, discard: true)
+        try write("a.txt", "changed on disk")
+        try workspace.open(path: "b.txt", temporary: true)
+        try workspace.open(path: "c.txt", temporary: true)
+        XCTAssertEqual(workspace.lastClosedPath, "a.txt")
+        try workspace.reopenLastClosedTab()
+        XCTAssertEqual(workspace.selectedDocumentID, "a.txt")
+        XCTAssertEqual(workspace.selectedDocument?.text, "changed on disk")
+        XCTAssertEqual(workspace.tabStates["a.txt"]?.selectionLocation, 2)
+        XCTAssertEqual(workspace.tabStates["a.txt"]?.scrollOffset, 12)
+        XCTAssertNil(workspace.lastClosedPath)
+        XCTAssertFalse(workspace.hasUnsavedChanges)
+    }
+
     func testMissingUnsafeAndSymlinkTabsLeaveOtherTabsAvailable() throws {
         try write("good.py", "print('hello')\n")
         let link = root.appendingPathComponent("link.py")

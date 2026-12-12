@@ -355,7 +355,7 @@ extension GitRepository {
         if let permissions = file.permissions { try manager.setAttributes([.posixPermissions: permissions], ofItemAtPath: url.path) }
     }
 
-    private static func worktreeFileURL(_ path: String, root: URL) throws -> URL {
+    static func worktreeFileURL(_ path: String, root: URL) throws -> URL {
         let url = try contained(path, root: root)
         var parent = root
         for component in path.split(separator: "/").dropLast() {

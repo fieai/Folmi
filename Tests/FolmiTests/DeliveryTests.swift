@@ -87,6 +87,51 @@ final class DeliveryTests: XCTestCase {
         XCTAssertTrue(shown.contains("refs/heads/main'"), "the refspec at the end of the command: \(shown)")
     }
 
+    @MainActor
+    func testChangingGerritTargetUpdatesVisibleCommitsAndCumulativeFileList() async throws {
+        let demo = try await DemoRepository.create()
+        let parent = demo.root.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        func git(_ args: [String]) async throws {
+            _ = try await CommandRunner.git(args, at: demo.root, environment: demo.environment)
+        }
+        try await git(["push", "--quiet", "demo", "HEAD:refs/heads/main"])
+        try await git(["commit", "--quiet", "-m", "补充说明"])
+        try await git(["push", "--quiet", "demo", "HEAD:refs/heads/topic"])
+        try await git(["add", "Notes.txt"])
+        try await git(["commit", "--quiet", "-m", "增加笔记\n\nChange-Id: I0123456789abcdef0123456789abcdef01234567"])
+        let model = FolmiModel(store: WorkspaceStore(url: parent.appendingPathComponent("workspace.json")))
+        let repository = GitRepository(url: demo.root, environment: demo.environment)
+        model.repository = repository; model.repositoryURL = demo.root
+        model.snapshot = try await repository.load()
+        model.deliveryKind = .gerrit; model.deliveryRemote = "demo"; model.deliveryBranch = "main"
+        let hosting = NSHostingView(rootView: DeliverySheet(model: model))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 650, height: 760), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = hosting; window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        func waitForPreview(_ title: String) async throws -> String {
+            let deadline = Date().addingTimeInterval(6)
+            var text = ""
+            repeat {
+                try await Task.sleep(for: .milliseconds(300))
+                text = try ScreenText.read(hosting).replacingOccurrences(of: " ", with: "")
+                if text.contains(title) { return text }
+            } while Date() < deadline
+            XCTFail("没有看到 \(title)\n\(text)")
+            return text
+        }
+        let first = try await waitForPreview("待送审2个提交")
+        XCTAssertTrue(first.contains("补充说明"), first)
+        XCTAssertTrue(first.contains("README.md"), first)
+        XCTAssertTrue(first.contains("一同送审"), first)
+        model.deliveryBranch = "topic"
+        let next = try await waitForPreview("待送审1个提交")
+        XCTAssertTrue(next.contains("增加笔记"), next)
+        XCTAssertTrue(next.contains("Notes.txt"), next)
+        XCTAssertFalse(next.contains("补充说明"), next)
+        XCTAssertFalse(next.contains("README.md"), next)
+    }
+
     /// The target branch moved on since the commit was made: the preview says so, 推送 rebases onto the remote's latest
     /// first and pushes the rebased commit, and the sheet closes once the push went through.
     @MainActor

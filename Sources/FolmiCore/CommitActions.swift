@@ -100,14 +100,81 @@ extension GitRepository {
     public func compareDetail(base: String, target: String) async throws -> CommitDetail {
         try await read { git in
             let from = try self.verifiedCommit(base, git: git), to = try self.verifiedCommit(target, git: git)
-            let meta = try git.run(["show", "-s", "--format=%cn%x00%ct", to]).text.split(separator: "\0").map(String.init)
-            var detail = CommitDetail(id: to, message: "", committer: meta.first ?? "",
-                                      committerDate: Date(timeIntervalSince1970: TimeInterval(meta.last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0),
-                                      files: try Self.commitFiles(base: from, target: to, git: git))
+            var detail = try Self.comparisonDetail(to, files: Self.commitFiles(base: from, target: to, git: git), git: git)
             detail.comparisonBase = from
             detail.comparesCommits = true
             return detail
         }
+    }
+
+    private static func comparisonDetail(_ id: String, files: [CommitFileChange], git: GitProcess) throws -> CommitDetail {
+        let meta = try git.run(["show", "-s", "--format=%cn%x00%ct", id]).text.split(separator: "\0").map(String.init)
+        return CommitDetail(id: id, message: "", committer: meta.first ?? "",
+                            committerDate: Date(timeIntervalSince1970: TimeInterval(meta.last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0),
+                            files: files)
+    }
+
+    /// The selected commit is the fixed side. The worktree includes both staged and unstaged changes on disk.
+    public func compareDetail(base: String, area: ChangeArea, snapshot: RepositorySnapshot) async throws -> CommitDetail {
+        try await read { git in
+            guard git.directory == snapshot.root else { throw FolmiError.staleSnapshot }
+            if area == .staged, snapshot.files.contains(where: \.isConflict) {
+                throw FolmiError.unsupported("请先解决冲突，再对比暂存区。")
+            }
+            let from = try self.verifiedCommit(base, git: git)
+            let args = Self.diffArguments(area) + ["--name-status", "-z", from, "--"]
+            var files = try Self.parseChangedFiles(git.run(args).text)
+            if area == .working {
+                // Git omits untracked files. A path removed from the index and recreated on disk
+                // is a single modification (or no change), never a deletion plus a second row.
+                let untracked = Set(snapshot.files.lazy.filter { $0.isUntracked && !$0.path.hasSuffix("/") }.map(\.path))
+                if !untracked.isEmpty {
+                    let removed = Set(files.filter { $0.status == "D" }.map(\.path))
+                    files.removeAll { untracked.contains($0.path) }
+                    for path in untracked {
+                        let existed = removed.contains(path)
+                        if existed, try Self.untrackedDiff(path, base: from, git: git, quiet: true).status == 0 { continue }
+                        var file = CommitFileChange(path: path, status: existed ? "M" : "A")
+                        file.untracked = true
+                        files.append(file)
+                    }
+                    files.sort { $0.path < $1.path }
+                }
+            }
+            var detail = try Self.comparisonDetail(from, files: files, git: git)
+            detail.localComparison = .init(area: area, fingerprint: snapshot.fingerprint)
+            return detail
+        }
+    }
+
+    public func compareDiff(base: String, local: CommitDetail.LocalComparison, file: CommitFileChange) async throws -> FileDiff {
+        try await read { git in
+            guard !base.isEmpty, base.allSatisfy(\.isHexDigit) else { throw FolmiError.unsupported("无效的提交编号。") }
+            let bytes: Data
+            if file.untracked {
+                bytes = try Self.untrackedDiff(file.path, base: file.status == "A" ? nil : base, git: git).stdout
+            } else {
+                bytes = try git.run(Self.diffArguments(local.area) + [base, "--", file.path]).stdout
+            }
+            let new: FileVersion = local.area == .working ? .worktree(file.path) : .object(":" + file.path)
+            let versions = FileVersions(old: file.status == "A" ? nil : .object(base + ":" + file.path),
+                                        new: file.status == "D" ? nil : new)
+            let key = [base, local.area.rawValue, local.fingerprint, file.path].joined(separator: "\0")
+            return Self.readOnlyDiff(bytes: bytes, file: file, area: local.area, key: key, versions: versions)
+        }
+    }
+
+    private static func untrackedDiff(_ path: String, base: String?, git: GitProcess, quiet: Bool = false) throws -> GitOutput {
+        let url = try worktreeFileURL(path, root: git.directory)
+        let type = try FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType
+        guard type == .typeRegular || type == .typeSymbolicLink else { throw FolmiError.staleSnapshot }
+        let old = try base.map { try git.run(["cat-file", "blob", $0 + ":" + path]).stdout }
+        var args = diffArguments(.working) + ["--no-index"]
+        if quiet { args.append("--quiet") }
+        let output = try git.run(args + ["--", old == nil ? "/dev/null" : "-", "./" + path], input: old, allowFailure: true)
+        // --no-index reports a difference with exit status 1.
+        guard output.status <= 1 else { throw FolmiError.git(exitCode: output.status, message: String(decoding: output.stderr, as: UTF8.self)) }
+        return output
     }
 
     /// One file's change between two commits. Read only.

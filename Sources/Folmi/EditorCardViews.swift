@@ -144,7 +144,9 @@ struct EditorCardPage: View {
         // within a tenth of a second, and the pages stack rather than push each other down mid-switch.
         let editorPage = model.content == .editor || model.content == .diff
         ZStack {
-            if editorPage, let editor = model.editorWorkspace {
+            if model.commitPreviewOrigin != nil {
+                CommitPreviewPane(model: model).transition(.page)
+            } else if editorPage, let editor = model.editorWorkspace {
                 EditorOrDiffPage(model: model, workspace: editor, tracker: tracker).id(editor.root.path).transition(.page)
             } else if model.content == .allChanges {
                 AllChangesView(model: model).id(model.repositoryURL?.path).transition(.page)
@@ -242,10 +244,18 @@ struct DiffToolbar: View {
     private var rendered: Bool { diff.map { model.showsRenderedMarkdownDiff($0) && EditorWorkspace.isMarkdownPath($0.file.path) } == true }
     var body: some View {
         let _ = PerfLog.body("DiffToolbar")
+        GeometryReader { geometry in
+            toolbar(compact: geometry.size.width < 610)
+        }
+        .frame(height: 34)
+    }
+
+    private func toolbar(compact: Bool) -> some View {
         HStack(spacing: 8) {
             if let diff {
                 Text(diff.file.path).themedFont(.system(size: 12, weight: .medium), points: 12).lineLimit(1).truncationMode(.middle)
-                Text(diff.area == .staged ? "已暂存" : "工作区").themedFont(.caption, points: 10).foregroundStyle(.secondary)
+                    .help(diff.file.path)
+                Text(diff.area == .staged ? "已暂存" : "工作区").themedFont(.caption, points: 10).foregroundStyle(.secondary).fixedSize()
             } else {
                 Text("\(model.fileDiffs.count) 个文件").themedFont(.system(size: 12, weight: .medium), points: 12)
             }
@@ -255,7 +265,7 @@ struct DiffToolbar: View {
                        action: model.toggleStageSelectedFiles)
                     .controlSize(.small).disabled(model.busy)
             }
-            if let diff, diff.area == .working {
+            if !compact, let diff, diff.area == .working {
                 DiscardFilesButton(model: model, files: [diff.file], diff: diff).controlSize(.small)
             }
             if let diff, diff.file.worktreeCode != "D", diff.file.indexCode != "D" {
@@ -269,6 +279,7 @@ struct DiffToolbar: View {
                     Label("在旁边编辑", systemImage: "rectangle.split.2x1").labelStyle(.titleAndIcon)
                 }
                 .controlSize(.small)
+                .fixedSize()
                 .disabled(model.busy)
                 .help("在差异旁边打开文件，跳到选中的改动；未选行时跳到第一处改动")
             }
@@ -276,23 +287,52 @@ struct DiffToolbar: View {
                 Button(diff.area == .staged ? "取消暂存" : "暂存文件") {
                     diff.area == .staged ? model.unstageFile(diff.file) : model.stageFile(diff.file)
                 }.controlSize(.small).disabled(model.busy)
-                Button("编辑") { model.editPath(diff.file.path) }.controlSize(.small)
+                if !compact { Button("编辑") { model.editPath(diff.file.path) }.controlSize(.small) }
             }
-            if let diff, EditorWorkspace.isMarkdownPath(diff.file.path) {
-                ThemedSegmented(options: [(true, "渲染"), (false, "源码")],
-                                selection: Binding(get: { rendered }, set: {
-                                    model.reviewCommentReveal = nil
-                                    model.markdownDiffRendered = $0
-                                }))
-                    .controlSize(.small)
-                .help("Markdown 改动按排版后的样子看，或看源码行")
-            }
-            if !rendered {
-                WhitespaceFoldToggle(model: model)
-                DiffLayoutPicker(model: model)
+            if compact {
+                moreActions
+            } else {
+                if let diff, EditorWorkspace.isMarkdownPath(diff.file.path) {
+                    ThemedSegmented(options: [(true, "渲染"), (false, "源码")], selection: markdownRendering)
+                        .controlSize(.small)
+                        .help("Markdown 改动按排版后的样子看，或看源码行")
+                }
+                if !rendered {
+                    WhitespaceFoldToggle(model: model)
+                    DiffLayoutPicker(model: model)
+                }
             }
         }
         .padding(.horizontal, 12).frame(height: 34)
+    }
+
+    private var markdownRendering: Binding<Bool> {
+        Binding(get: { rendered }, set: {
+            model.reviewCommentReveal = nil
+            model.markdownDiffRendered = $0
+        })
+    }
+
+    private var moreActions: some View {
+        Menu {
+            if !rendered {
+                Picker("差异布局", selection: Binding(get: { model.diffLayout }, set: { model.diffLayout = $0 })) {
+                    ForEach(DiffLayout.allCases, id: \.self) { Text($0.title).tag($0) }
+                }.pickerStyle(.inline)
+                Toggle("折叠空白改动", isOn: Binding(get: { model.foldWhitespace }, set: { model.foldWhitespace = $0 }))
+            }
+            if let diff, EditorWorkspace.isMarkdownPath(diff.file.path) {
+                Toggle("渲染 Markdown", isOn: markdownRendering)
+                if rendered { Button("编辑") { model.editPath(diff.file.path) } }
+            }
+            if let diff, diff.area == .working {
+                Divider()
+                DiscardFilesButton(model: model, files: [diff.file], diff: diff)
+            }
+        } label: {
+            Label("差异显示和更多操作", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
+        }
+        .menuStyle(.borderlessButton).fixedSize().help("差异显示和更多操作")
     }
 }
 

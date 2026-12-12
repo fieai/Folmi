@@ -82,6 +82,8 @@ final class EditorGutterTests: XCTestCase {
         editor.updateText(id: "README.md", text: current)
         let change = try XCTUnwrap(GutterDiff.changes(base: base.text, current: current).last)
         let revision = editor.indexRevision
+        let external = await model.stagedLineKeys(paths: [base.path])
+        XCTAssertFalse(external.isEmpty)
 
         model.stageEditorChange(base: base, data: base.encoded(GutterDiff.staged(base: base.text, current: current, change: change)))
         try await eventually { !model.busy }
@@ -90,10 +92,57 @@ final class EditorGutterTests: XCTestCase {
         XCTAssertEqual(staged?.text, base.text + "来自编辑器的未保存行\n")
         XCTAssertEqual(try String(contentsOf: demo.root.appendingPathComponent("README.md"), encoding: .utf8), disk, "the file on disk is not saved")
         XCTAssertNotEqual(editor.indexRevision, revision, "open editors are told to reload their gutter base")
+        let allKeys = await model.stagedLineKeys(paths: [base.path])
+        let added = allKeys.subtracting(external)
+        XCTAssertFalse(added.isEmpty)
+        XCTAssertTrue(added.isSubset(of: model.reviewLedger.keys))
+        XCTAssertTrue(external.isDisjoint(with: model.reviewLedger.keys), "git add in the same hunk stays unreviewed")
+        try await eventually { model.commitCheck?.fingerprint == model.snapshot?.fingerprint }
+        XCTAssertNotNil(model.unreviewedStaged[base.path])
 
         model.stageEditorChange(base: base, data: Data("stale\n".utf8))
         try await eventually { !model.busy }
         XCTAssertNotNil(model.errorMessage, "an outdated gutter base is refused")
+        XCTAssertEqual(model.reviewLedger.keys.intersection(allKeys), added)
+    }
+
+    @MainActor
+    func testEditorHunkAcceptanceFollowsUndoAndRedo() async throws {
+        let demo = try await DemoRepository.create()
+        cleanupURLs.append(demo.root.deletingLastPathComponent())
+        let store = WorkspaceStore(url: demo.root.deletingLastPathComponent().appendingPathComponent("workspace.json"))
+        let model = FolmiModel(store: store)
+        model.open(demo.root, environment: demo.environment, demo: true)
+        try await eventually { !model.busy && model.unreviewedStaged["README.md"] != nil }
+        let path = "Sources/Greeting.swift"
+        let loader = try XCTUnwrap(model.editorWorkspace?.loadIndexBase)
+        let loaded = await loader(path)
+        let base = try XCTUnwrap(loaded)
+        let disk = try String(contentsOf: demo.root.appendingPathComponent(path), encoding: .utf8)
+        let change = try XCTUnwrap(GutterDiff.changes(base: base.text, current: disk).first)
+        let text = GutterDiff.staged(base: base.text, current: disk, change: change)
+        model.stageEditorChange(base: base, data: base.encoded(text))
+        try await eventually { !model.busy && model.commitCheck?.fingerprint == model.snapshot?.fingerprint }
+        let keys = await model.stagedLineKeys(paths: [path])
+        XCTAssertFalse(keys.isEmpty)
+        XCTAssertTrue(keys.isSubset(of: model.reviewLedger.keys))
+        XCTAssertNil(model.unreviewedStaged[path])
+        XCTAssertNotNil(model.unreviewedStaged["README.md"])
+
+        model.undoGitOperation()
+        try await eventually { !model.busy }
+        let undone = await loader(path)
+        XCTAssertEqual(undone, base)
+        XCTAssertTrue(keys.isDisjoint(with: model.reviewLedger.keys))
+
+        model.redoGitOperation()
+        try await eventually { !model.busy && model.commitCheck?.fingerprint == model.snapshot?.fingerprint }
+        let redone = await loader(path)
+        XCTAssertEqual(redone?.text, text)
+        XCTAssertTrue(keys.isSubset(of: model.reviewLedger.keys))
+        XCTAssertNil(model.unreviewedStaged[path])
+        XCTAssertNotNil(model.unreviewedStaged["README.md"])
+        XCTAssertNil(model.errorMessage)
     }
 
     @MainActor

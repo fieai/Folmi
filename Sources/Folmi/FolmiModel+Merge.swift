@@ -90,6 +90,7 @@ extension FolmiModel {
         historyPath = path
         historySearch = nil
         compareBaseID = nil
+        historyLocalArea = nil
         historyRequestedLimit = Self.historyLimit
         selectedCommitID = nil
         showContent(.history)

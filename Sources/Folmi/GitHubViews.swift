@@ -21,7 +21,9 @@ struct GitHubDeliveryDetails: View {
             if let status, case let .unavailable(reason, command) = status.access {
                 Text(reason)
                 HStack {
-                    Text(command).fontDesign(.monospaced).textSelection(.enabled)
+                    Text(command)
+                        .themedFont(.system(size: 13, weight: .medium), points: 13)
+                        .foregroundStyle(ThemeColor(token: .foreground)).textSelection(.enabled)
                     Button("复制命令") {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(command, forType: .string)

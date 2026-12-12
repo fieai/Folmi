@@ -82,7 +82,7 @@ public struct CommitSummary: Identifiable, Sendable, Codable {
 public struct RemoteBranch: Identifiable, Sendable, Equatable, Codable {
     public let name: String
     public let remote: String
-    let object: String
+    public let object: String
     public var id: String { remote + "/" + name }
     var ref: String { "refs/remotes/" + id }
 }

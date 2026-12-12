@@ -163,6 +163,10 @@ struct HistoryView: View {
             }.themedFont(.system(size: 12), points: 12).padding(.horizontal, 12).padding(.vertical, 8)
                 .help("输入时筛选已加载的提交；按回车搜索所选范围内全部提交的说明。")
             Divider()
+            if !model.history.isEmpty {
+                comparisonBar
+                Divider()
+            }
             if filtered.isEmpty && !model.historyLoading {
                 Text(historyEmptyMessage(querying: querying)).themedFont(.caption, points: 10).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -172,23 +176,28 @@ struct HistoryView: View {
                         LazyVStack(spacing: 0) {
                             ForEach(filtered) { commit in
                                 let labels = commit.refs.isEmpty ? [] : HistoryRefLabel.labels(commit.refs, overview: overview)
+                                let selected = commit.id == model.selectedCommitID
+                                let start = model.historyLocalArea == nil ? commit.id == model.compareBaseID : selected
                                 HistoryRow(commit: commit, row: filtering ? nil : rowsByID[commit.id],
                                            graphWidth: graphWidth, layout: rowLayout, isHead: commit.id == model.snapshot?.head,
-                                           selected: commit.id == model.selectedCommitID, labels: labels) { branch, side in
+                                           selected: selected, start: start, end: selected && !start && model.compareBaseID != nil,
+                                           labels: labels) { branch, side in
                                     model.setHistoryComparison(.init(localRef: "refs/heads/" + branch, side: side))
                                 }
                                 .id(commit.id)
                                 .contentShape(Rectangle())
                                 .onTapGesture {
                                     focused = true
+                                    let extending = (NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags).contains(.command)
                                     Task {
                                         guard model.historyComparison == comparison else { return }
-                                        await model.selectCommit(commit.id)
+                                        await model.selectHistoryRow(commit.id, extending: extending)
                                     }
                                 }
                                 .accessibilityElement(children: labels.contains { $0.ahead > 0 || $0.behind > 0 } ? .contain : .combine)
-                                .accessibilityAddTraits(commit.id == model.selectedCommitID ? [.isButton, .isSelected] : .isButton)
+                                .accessibilityAddTraits(selected || start ? [.isButton, .isSelected] : .isButton)
                                 .accessibilityAction { Task { await model.selectCommit(commit.id) } }
+                                .accessibilityAction(named: "与选中的提交对比") { Task { await model.selectHistoryRow(commit.id, extending: true) } }
                                 .contextMenu { rowMenu(commit) }
                             }
                         }
@@ -209,6 +218,8 @@ struct HistoryView: View {
         .onKeyPress(phases: .down) { press in
             guard press.modifiers.isDisjoint(with: [.command, .control, .option]) else { return .ignored }
             switch press.key {
+            case .escape where model.compareBaseID != nil || model.historyLocalArea != nil:
+                model.setCompareBase(nil); return .handled
             case .downArrow: model.moveCommitSelection(by: 1, in: filtered); return .handled
             case .upArrow: model.moveCommitSelection(by: -1, in: filtered); return .handled
             default: break
@@ -242,7 +253,50 @@ struct HistoryView: View {
         }
         .onChange(of: model.repositoryURL) { _, _ in historyQuery = "" }
         .onChange(of: model.historyComparison) { _, _ in historyQuery = "" }
+        .onChange(of: model.history.isEmpty) { _, empty in
+            if empty, model.historyLoading, model.historySearch == nil { historyQuery = "" }
+        }
         .onChange(of: model.historyPath) { _, path in if path != nil { historyQuery = model.historySearch ?? "" } }
+    }
+
+    private var comparisonBar: some View {
+        HStack(spacing: 6) {
+            Text("对比").foregroundStyle(.secondary)
+            localTarget(.working)
+            localTarget(.staged)
+            Spacer(minLength: 0)
+            if model.historyLocalArea != nil || model.compareBaseID != nil {
+                Text(model.historyLocalArea != nil ? "点提交换起点" : "点提交换终点")
+                    .foregroundStyle(.secondary).lineLimit(1)
+                QuietButton(title: "结束对比") { model.setCompareBase(nil) }.help("结束对比（Esc）")
+            } else {
+                Text("按住 ⌘ 点另一笔提交可对比").foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+        .themedFont(.caption, points: 11)
+        .padding(.horizontal, 10).frame(height: 30)
+        .background(ThemeColor(token: .header))
+    }
+
+    private func localTarget(_ area: ChangeArea) -> some View {
+        let enabled = area != .staged || model.snapshot?.files.contains(where: \.isConflict) != true
+        let selected = model.historyLocalArea == area
+        let help = area == .working ? "对比选中的提交和磁盘上已保存的文件，包括新文件。" : "对比选中的提交和暂存区，下次提交只带走暂存区的内容。"
+        return Button {
+            focused = true
+            Task { await model.compareHistoryWithLocal(area) }
+        } label: {
+            Label(area == .working ? "工作区" : "暂存区", systemImage: area == .working ? "folder" : "tray")
+                .foregroundStyle(ThemeColor(token: selected ? .accent : .foreground))
+                .padding(.horizontal, 7).padding(.vertical, 3)
+                .themedBackground(ThemeColor(token: selected ? .accent : .hover, opacity: selected ? 0.15 : 1), .control)
+        }
+        .buttonStyle(.pressable)
+        .disabled(!enabled || model.selectedCommitID == nil)
+        .opacity(enabled ? 1 : 0.5)
+        .help(enabled ? help : "请先解决冲突，再对比暂存区。")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("history-compare-" + area.rawValue)
     }
 
     private func graphHeader(querying: Bool, filteredCount: Int) -> some View {
@@ -369,9 +423,15 @@ struct HistoryView: View {
            let commit = model.history.first(where: { $0.id == detail.id }) {
             HSplitView {
                 VStack(alignment: .leading, spacing: 0) {
-                    if let base = model.compareBaseID, base != detail.id {
-                        CompareBanner(base: model.history.first { $0.id == base }, target: commit, files: detail.files.count,
-                                      onEnd: { model.setCompareBase(nil) })
+                    if let local = detail.localComparison {
+                        CompareBanner(base: "\(commit.shortID) \(commit.subject)",
+                                      target: local.area == .working ? "工作区 · 磁盘上已保存的文件" : "暂存区 · 下次提交的内容",
+                                      files: detail.files.count, swap: nil)
+                    } else if let base = model.compareBaseID, base != detail.id {
+                        let start = model.history.first { $0.id == base }
+                        CompareBanner(base: start.map { "\($0.shortID) \($0.subject)" } ?? String(base.prefix(7)),
+                                      target: "\(commit.shortID) \(commit.subject)", files: detail.files.count,
+                                      swap: start == nil ? nil : { Task { await model.compareHistory(base: commit.id, selected: base) } })
                     } else {
                         CommitInfo(commit: commit, detail: detail)
                         CommitActionBar(model: model, commit: commit,
@@ -400,7 +460,7 @@ struct HistoryView: View {
                                 if model.historyPath != file.path {
                                     Button("只看这个文件的提交历史") { model.showFileHistory(file.path) }
                                 }
-                                if model.compareBaseID == nil || model.compareBaseID == detail.id {
+                                if detail.localComparison == nil && (model.compareBaseID == nil || model.compareBaseID == detail.id) {
                                     Button("恢复成这次提交后的样子") { model.restoreFile(file.path, from: detail.id, side: .after) }.disabled(model.busy)
                                     Button("恢复成这次提交前的样子") { model.restoreFile(file.path, from: detail.id, side: .before) }.disabled(model.busy)
                                 }
@@ -425,7 +485,7 @@ struct HistoryView: View {
     }
 
     @ViewBuilder private func diffPane(detail: CommitDetail, commit: CommitNode) -> some View {
-        let scope = HistoryDiffScope(commit: detail.id, base: model.compareBaseID)
+        let scope = HistoryDiffScope(commit: detail.id, base: model.compareBaseID, local: detail.localComparison)
         let titles = sideTitles(detail: detail, commit: commit)
         GeometryReader { geometry in
             let unified = model.diffLayout.usesUnified(width: geometry.size.width)
@@ -444,7 +504,7 @@ struct HistoryView: View {
                     if let diff = model.commitFileDiff, diff.file.path == model.selectedCommitFile {
                         SideBySideFile.history(diff, sideTitles: titles, unified: unified, columnWidth: columnWidth,
                                                previewHeight: max(ChangePreview.defaultHeight, geometry.size.height - 60))
-                            .id(detail.id + diff.file.path)
+                            .id(diff.fingerprint)
                     } else {
                         WaitingIndicator().controlSize(.small).padding(20)
                     }
@@ -454,7 +514,10 @@ struct HistoryView: View {
     }
 
     private func sideTitles(detail: CommitDetail, commit: CommitNode) -> (String, String) {
-        if let base = model.compareBaseID, base != detail.id { return ("起点 \(base.prefix(7))（旧）", "终点 \(commit.shortID)（新）") }
+        if let local = detail.localComparison {
+            return ("起点 \(commit.shortID)", local.area == .working ? "工作区（已保存）" : "暂存区")
+        }
+        if let base = model.compareBaseID, base != detail.id { return ("起点 \(base.prefix(7))", "终点 \(commit.shortID)") }
         return (commit.isMerge ? "第一个父提交（旧）" : "父提交（旧）", "此提交（新）")
     }
 
@@ -501,6 +564,8 @@ private struct HistoryRow: View {
     let layout: HistoryRowLayout
     let isHead: Bool
     let selected: Bool
+    let start: Bool
+    let end: Bool
     let labels: [HistoryRefLabel]
     let compare: (String, BranchOverview.Comparison.Side) -> Void
 
@@ -509,6 +574,10 @@ private struct HistoryRow: View {
             CommitGraphCell(row: row, isHead: isHead, isMerge: commit.isMerge)
                 .frame(width: graphWidth, height: HistoryGraphMetrics.rowHeight)
                 .clipped()
+            if start || end {
+                Text(start ? "起点" : "终点").themedFont(.caption.weight(.medium), points: 10)
+                    .foregroundStyle(.themed(.accent)).fixedSize()
+            }
             if !labels.isEmpty {
                 // Labels outrank the subject: on a narrow row the subject gives way first, then the labels truncate.
                 HStack(spacing: 4) {
@@ -535,7 +604,7 @@ private struct HistoryRow: View {
         // Should a row still not fit, it overflows on the right; centring it would hide the graph.
         .frame(maxWidth: .infinity, minHeight: HistoryGraphMetrics.rowHeight, maxHeight: HistoryGraphMetrics.rowHeight, alignment: .leading)
         .clipped()
-        .background(ThemeColor(token: .selectedFill, opacity: selected ? 1 : 0))
+        .background(ThemeColor(token: .selectedFill, opacity: selected || start ? 1 : 0))
         .help(commit.subject)
     }
 }
@@ -707,33 +776,31 @@ private struct CommitActionBar: View {
     }
 }
 
-/// Shown instead of one commit's info while two commits are compared.
+/// A comparison is read-only. Only two saved commits can exchange places.
 private struct CompareBanner: View {
-    let base: CommitNode?
-    let target: CommitNode
+    let base: String
+    let target: String
     let files: Int
-    let onEnd: () -> Void
+    let swap: (() -> Void)?
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Image(systemName: "arrow.left.arrow.right").foregroundStyle(ThemeColor(token: .accent))
-                Text("对比两个提交").themedFont(.system(size: 12.5, weight: .semibold), points: 12.5)
+                Text("\(files) 个文件不同").themedFont(.system(size: 12.5, weight: .semibold), points: 12.5)
                 Spacer()
-                QuietButton(title: "结束对比", action: onEnd)
+                if let swap { QuietButton(title: "交换起终点", action: swap) }
             }
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 3) {
                 GridRow {
                     Text("起点").foregroundStyle(.secondary)
-                    Text("\(base?.shortID ?? "") \(base?.subject ?? "")").lineLimit(1).truncationMode(.tail)
+                    Text(base).lineLimit(1).truncationMode(.tail).help(base)
                 }
                 GridRow {
                     Text("终点").foregroundStyle(.secondary)
-                    Text("\(target.shortID) \(target.subject)").lineLimit(1).truncationMode(.tail)
+                    Text(target).lineLimit(1).truncationMode(.tail).help(target)
                 }
-                GridRow { Text("文件").foregroundStyle(.secondary); Text("\(files) 个不同") }
             }
             .themedFont(.caption, points: 10)
-            Text("在上面选别的提交可换终点；右键提交可换起点。").themedFont(.caption2, points: 10).foregroundStyle(.secondary)
         }
         .padding(10)
     }

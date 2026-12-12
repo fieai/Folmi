@@ -116,7 +116,7 @@ struct NativeCodeEditor: NSViewRepresentable {
         coordinator.lastPresentation = workspace.presentation; coordinator.lastDark = effectiveDark
         // A reveal may arrive before the native editor is first created (Cmd+P or search).
         // Do not consume it by initializing the coordinator to the same revision then restoring silently.
-        let navigating = workspace.navigationRevision > 0 && (workspace.navigationColumn == nil || workspace.navigationColumn == (column ?? workspace.columns.activeID))
+        let navigating = workspace.navigationColumn == (column ?? workspace.columns.activeID)
         coordinator.restorePosition(scroll: scroll, reveal: navigating && !workspace.navigationRestoresScroll,
                                     focus: navigating && workspace.navigationRestoresScroll && !behindReader)
         coordinator.isUpdating = false
@@ -192,7 +192,7 @@ struct NativeCodeEditor: NSViewRepresentable {
         }
         coordinator.isUpdating = false
         let navigation = coordinator.navigationRevision != workspace.navigationRevision
-            && (workspace.navigationColumn == nil || column == nil || workspace.navigationColumn == column)
+            && workspace.navigationColumn == (column ?? workspace.columns.activeID)
         coordinator.navigationRevision = workspace.navigationRevision
         if behindReader {
             if switched || navigation { coordinator.deferredRestore = true; coordinator.deferredReveal = coordinator.deferredReveal || navigation }
@@ -685,7 +685,7 @@ struct NativeCodeEditor: NSViewRepresentable {
             let kind = change.isInsertion ? "新增 \(change.new.count) 行" : change.isDeletion ? "删除 \(change.old.count) 行" : "修改 \(change.old.count) → \(change.new.count) 行"
             let canStage = parent.workspace.stageIndexText != nil && !base.mixedNewlines
             let stageHelp = base.mixedNewlines ? "暂存区版本混用了多种换行符，请在「差异」里按块暂存。" :
-                "只把这一段写进暂存区，包括尚未保存的编辑；其余行保持暂存区原样。"
+                "只把这一段写进暂存区。未保存的编辑也能暂存，磁盘文件保持原样。"
             let popover = NSPopover()
             popover.behavior = .transient
             popover.contentViewController = NSHostingController(rootView: GutterPeekView(

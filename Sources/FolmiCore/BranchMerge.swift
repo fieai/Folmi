@@ -43,14 +43,16 @@ extension GitRepository {
         let commit = resolved.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let incoming = Int(try git.run(["rev-list", "--count", "HEAD..\(commit)"]).text.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
         let fastForward = try git.run(["merge-base", "--is-ancestor", "HEAD", commit], allowFailure: true).status == 0
-        var conflicts: [String] = []
-        if incoming > 0, !fastForward {
-            let merged = try git.run(["merge-tree", "--write-tree", "--name-only", "--no-messages", "HEAD", commit], allowFailure: true)
-            if merged.status == 1 { conflicts = Array(Set(merged.text.components(separatedBy: "\n").dropFirst().filter { !$0.isEmpty })).sorted() }
-        }
+        let conflicts = incoming > 0 && !fastForward ? try Self.mergeConflicts(head, commit, git: git) : []
         return MergePlan(source: source, sourceCommit: commit, branch: current.branch, head: head, incoming: incoming,
                          fastForward: fastForward, conflicts: conflicts, fingerprint: current.fingerprint,
                          hasTrackedChanges: current.files.contains { !$0.isUntracked })
+    }
+
+    static func mergeConflicts(_ head: String, _ commit: String, git: GitProcess) throws -> [String] {
+        let merged = try git.run(["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", head, commit], allowFailure: true)
+        guard merged.status == 1 else { return [] }
+        return Array(Set(merged.text.components(separatedBy: "\0").dropFirst().filter { !$0.isEmpty })).sorted()
     }
 
     /// Runs the planned merge after checking nothing moved since the plan was read. A conflict stops half way, the
