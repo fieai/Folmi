@@ -23,6 +23,29 @@ public struct TransferPreview: Sendable, Equatable {
 }
 
 extension GitRepository {
+    public struct BranchComparison: Sendable {
+        public let left: TransferPreview
+        public let right: TransferPreview
+        public let files: [CommitFileChange]
+        /// Nil means mergeability could not be established, e.g. unrelated histories.
+        public let conflicts: [String]?
+    }
+
+    /// Use the two displayed tips throughout. Neither branch needs to be checked out.
+    public func compareBranches(left: String, right: String) async throws -> BranchComparison {
+        try await read { git in
+            let a = try self.verifiedCommit(left, git: git), b = try self.verifiedCommit(right, git: git)
+            let first = try Self.transferPreview(tip: a, other: b, git: git)
+            let second = try Self.transferPreview(tip: b, other: a, git: git)
+            let conflicts: [String]?
+            if first.count == 0 || second.count == 0 { conflicts = [] }
+            else if first.base == nil { conflicts = nil }
+            else { conflicts = try? Self.mergeConflicts(a, b, git: git) }
+            return BranchComparison(left: first, right: second,
+                                    files: try Self.commitFiles(base: a, target: b, git: git, detectRenames: true), conflicts: conflicts)
+        }
+    }
+
     /// With no tracking ref we can show the history the new branch will point at, but cannot claim
     /// these are all new commits on the server.
     public func outgoingPreview(head: String, target: String?) async throws -> TransferPreview {
@@ -40,9 +63,10 @@ extension GitRepository {
     }
 
     /// The changes sidebar only needs subjects. No fetch, file list or merge simulation for these rows.
-    public func recentTransferCommits(tip: String, other: String, limit: Int) async throws -> [TransferPreview.Commit] {
+    public func recentTransferCommits(tip: String, other: String?, limit: Int) async throws -> [TransferPreview.Commit] {
         try await read { git in
-            guard !tip.isEmpty, !other.isEmpty, tip.allSatisfy(\.isHexDigit), other.allSatisfy(\.isHexDigit) else {
+            guard !tip.isEmpty, tip.allSatisfy(\.isHexDigit),
+                  other.map({ !$0.isEmpty && $0.allSatisfy(\.isHexDigit) }) ?? true else {
                 throw FolmiError.unsupported("无效的提交编号。")
             }
             return try Self.transferCommits(tip: tip, other: other, offset: 0, limit: max(0, limit), git: git)
@@ -82,9 +106,9 @@ extension GitRepository {
             if result.status == 0 {
                 let start = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 base = start
-                files = try commitFiles(base: start, target: tip, git: git)
+                files = try commitFiles(base: start, target: tip, git: git, detectRenames: true)
                 if let incoming {
-                    let paths = Set(files.map(\.path))
+                    let paths = Set(files.flatMap(\.paths))
                     let local = Set(incoming.files.map(\.path) + incoming.files.compactMap(\.originalPath))
                     working = overlappingPaths(paths, with: local)
                     if start != other {

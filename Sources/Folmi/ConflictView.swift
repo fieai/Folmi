@@ -41,6 +41,7 @@ struct ConflictView: View {
     @State private var showsAncestor = false
     @State private var ancestor: String?
     @State private var ancestorLoading = false
+    @State private var resolution: ConflictResolution?
     @Environment(\.folmiTheme) private var theme
 
     private var path: String { diff.file.path }
@@ -75,6 +76,9 @@ struct ConflictView: View {
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .sheet(item: $resolution) { request in
+            ConflictResolutionSheet(model: model, request: request).folmiSheetStyle()
+        }
         .task(id: diff.fingerprint) {
             let result = try? await model.repository?.conflictFile(path)
             if !Task.isCancelled { file = result; loaded = true }
@@ -99,6 +103,15 @@ struct ConflictView: View {
             }
             Spacer(minLength: 8)
             if let file, !file.blocks.isEmpty {
+                Button("三栏解决…") {
+                    if let state = model.snapshot {
+                        resolution = ConflictResolution(path: path, file: file, fingerprint: state.fingerprint,
+                                                        rebase: state.operation == .rebase)
+                    }
+                }
+                .buttonStyle(.folmiProminent).controlSize(.small)
+                .accessibilityIdentifier("conflict-three-way")
+                .disabled(model.busy || model.snapshot == nil)
                 Toggle("共同祖先", isOn: $showsAncestor)
                     .toggleStyle(.checkbox).controlSize(.small)
                     .help("查看合并前两个版本共有的内容")

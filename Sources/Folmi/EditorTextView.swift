@@ -19,6 +19,8 @@ class EditorTextView: NSTextView {
     var openLink: ((String) -> Void)?
     /// Pastes the selected lines, with their file and line numbers, into the terminal.
     var sendSelection: ((NSRange) -> Void)?
+    var compareClipboard: ((String, Bool) -> Void)?
+    var sourceClicked: ((Int) -> Void)?
     /// Set for JavaScript, TypeScript and Python files: 查看调用关系 for the name at a position.
     var showCalls: ((Int) -> Void)?
     var assistSelection: ((AIAssistState.Mode, String) -> Void)?
@@ -195,6 +197,15 @@ class EditorTextView: NSTextView {
     /// Right-click in a table or a code block adds its commands above the usual ones.
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = super.menu(for: event) ?? NSMenu()
+        if let compareClipboard {
+            let range = selectedRange()
+            let hasSelection = range.length > 0
+            let source = hasSelection ? (string as NSString).substring(with: range) : string
+            let item = MarkdownMenuItem(title: hasSelection ? "选中内容与剪贴板对比…" : "整个文件与剪贴板对比…") {
+                compareClipboard(source, hasSelection)
+            }
+            menu.insertItem(item, at: 0)
+        }
         if let showCalls {
             let location = characterIndexForInsertion(at: convert(event.locationInWindow, from: nil))
             let entry = MarkdownMenuItem(title: "查看调用关系") { showCalls(location) }
@@ -331,6 +342,9 @@ class EditorTextView: NSTextView {
         }
         super.mouseDown(with: event)
         // NSTextView tracks the drag until the button is released, so the selection is final here.
+        if markdownEditing, event.clickCount == 1, modifiers.isEmpty, !hasMarkedText(), selectedRange().length == 0 {
+            sourceClicked?(selectedRange().location)
+        }
         if markdownEditing || selectionAI != nil { overlays.mouseUp() }
     }
     /// The character under a point in view coordinates, or nil past the end of its line.

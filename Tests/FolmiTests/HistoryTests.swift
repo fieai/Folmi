@@ -157,6 +157,42 @@ final class HistoryTests: XCTestCase {
     }
 
     @MainActor
+    func testPatchImportProtectsEditorDraftAndCanBeUndoneWithoutTouchingStagedFiles() async throws {
+        let demo = try await DemoRepository.create()
+        let parent = demo.root.deletingLastPathComponent()
+        cleanupURLs.append(parent)
+        let model = FolmiModel(store: WorkspaceStore(url: parent.appendingPathComponent("settings.json")))
+        model.open(demo.root, environment: demo.environment, demo: true)
+        try await eventually { !model.busy && model.snapshot != nil }
+        let repository = try XCTUnwrap(model.repository)
+        let snapshot = try XCTUnwrap(model.snapshot)
+        let workspace = try XCTUnwrap(model.editorWorkspace)
+        let path = "docs/changes.md"
+        let file = demo.root.appendingPathComponent(path)
+        let before = try String(contentsOf: file, encoding: .utf8)
+        let patch = "--- a/\(path)\n+++ b/\(path)\n@@ -1,3 +1,4 @@\n # 更新记录\n \n - 0.1 演示基线\n+- 导入的改动\n"
+        let plan = try await repository.previewPatch(.imported(Data(patch.utf8)), expectedFingerprint: snapshot.fingerprint)
+        XCTAssertNil(plan.blocker)
+        try workspace.open(path: path, asText: true)
+        workspace.updateText(id: path, text: "没保存的草稿")
+        model.applyHistoryPatch(plan, title: "导入补丁", repository: repository)
+        try await eventually { !model.busy }
+        XCTAssertTrue(model.errorMessage?.contains("保存") == true)
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), before)
+        XCTAssertNil(model.undoLabel)
+        try workspace.close(id: path, discard: true)
+        model.applyHistoryPatch(plan, title: "导入补丁", repository: repository)
+        try await eventually { !model.busy }
+        XCTAssertEqual(model.undoLabel, "导入补丁")
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), before + "- 导入的改动\n")
+        XCTAssertEqual(model.snapshot?.files.filter(\.hasStaged), snapshot.files.filter(\.hasStaged))
+        model.undoGitOperation()
+        try await eventually { !model.busy }
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), before)
+        XCTAssertEqual(model.snapshot?.files.filter(\.hasStaged), snapshot.files.filter(\.hasStaged))
+    }
+
+    @MainActor
     func testGraphCommandSelectionAndLocalComparisonsFollowTheSelectedCommit() async throws {
         let demo = try await DemoRepository.create()
         let parent = demo.root.deletingLastPathComponent()

@@ -309,7 +309,9 @@ extension FolmiModel {
                     projects[index].lastDeliveryKind = plan.kind
                     scheduleSave()
                 }
-                if delivered, plan.kind == .gerrit { await watchReview(commit: head, remote: remote, branch: targetBranch, root: plan.root) }
+                if delivered, plan.kind == .gerrit {
+                    await watchReview(commit: head, remote: remote, branch: targetBranch, root: plan.root, base: plan.base?.commit)
+                }
                 if delivered, plan.kind == .push {
                     // Pushing to the pinned URL bypasses Git's update of the named remote's tracking ref.
                     let (base, problem, _) = await fetchTarget(root: plan.root, remote: remote, branch: targetBranch)

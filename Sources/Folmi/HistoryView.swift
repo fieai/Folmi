@@ -11,8 +11,12 @@ struct HistoryView: View {
     @State private var rewordText = ""
     @State private var squashText = ""
     @State private var branchFrom: CommitNode?
+    @State private var browsing: CommitNode?
+    @State private var partialRestore: HistoryRestoreRequest?
     @State private var branchName = ""
     @State private var historyQuery = ""
+    @State private var searchCode = false
+    @State private var historyTool: HistoryTool?
     @State private var filterResult: (request: FilterRequest, commits: [CommitNode])?
     @State private var continuous = false
     @State private var diffSearchRequest = 0
@@ -26,7 +30,7 @@ struct HistoryView: View {
 
     private var filterRequest: FilterRequest? {
         let query = historyQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard model.historySearch == nil, !query.isEmpty else { return nil }
+        guard !searchCode, model.historySearch == nil, !query.isEmpty else { return nil }
         return FilterRequest(query: query, revision: model.historyRevision)
     }
 
@@ -57,6 +61,17 @@ struct HistoryView: View {
                   model.commitDetail?.files.isEmpty == false else { return .ignored }
             diffSearchRequest += 1
             return .handled
+        }
+        .sheet(item: $partialRestore) { request in
+            HistoryRestoreSheet(model: model, request: request).folmiSheetStyle()
+        }
+        .sheet(item: $historyTool) { tool in
+            HistoryToolSheet(model: model, tool: tool).folmiSheetStyle()
+        }
+        .sheet(item: $browsing) { commit in
+            if let repository = model.repository {
+                HistoryTreeSheet(model: model, repository: repository, commit: commit).folmiSheetStyle()
+            }
         }
         .sheet(item: $rewording) { detail in
             RewordSheet(text: $rewordText, onCancel: { rewording = nil },
@@ -117,7 +132,7 @@ struct HistoryView: View {
     private var graphList: some View {
         let filtered = filteredHistory
         // A path filter skips commits, so the lanes would not connect: the graph is left out, as when filtering.
-        let querying = model.historySearch != nil || !historyQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let querying = model.historySearch != nil || (!searchCode && !historyQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         let filtering = querying || model.historyPath != nil || model.historyComparison != nil
         let lanes = min(HistoryGraphMetrics.maximumLanes, model.historyLaneCount)
         let rowLayout = HistoryRowLayout(width: listWidth, lanes: filtering ? 0 : lanes)
@@ -143,10 +158,17 @@ struct HistoryView: View {
                 .accessibilityIdentifier("history-path-filter")
             }
             HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("筛选提交，按回车搜索提交说明", text: $historyQuery)
+                Picker("搜索范围", selection: $searchCode) {
+                    Text("提交说明").tag(false)
+                    Text("代码增删").tag(true)
+                }
+                .labelsHidden().fixedSize().controlSize(.small)
+                .onChange(of: searchCode) { _, code in
+                    if model.historySearch != nil { model.searchHistory(historyQuery, code: code) }
+                }
+                TextField(searchCode ? "输入代码，按回车搜索增删行" : "筛选提交，按回车搜索提交说明", text: $historyQuery)
                     .textFieldStyle(.plain)
-                    .onSubmit { model.searchHistory(historyQuery) }
+                    .onSubmit { model.searchHistory(historyQuery, code: searchCode) }
                     .onChange(of: historyQuery) { _, query in
                         if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { model.searchHistory("") }
                         PerfLog.uiFrame("history.filter")
@@ -160,8 +182,19 @@ struct HistoryView: View {
                     Button("继续加载 \(FolmiModel.historyLimit) 个") { Task { await model.loadMoreHistory() } }
                         .disabled(model.historyLoading).accessibilityIdentifier("history-load-more")
                 }
+                Menu {
+                    Button("按顺序挑选多个提交…") {
+                        historyTool = .batch(filtered, model.selectedCommitID)
+                    }.disabled(filtered.isEmpty)
+                    Button("从本地记录找回提交…") { historyTool = .recover }
+                    Divider()
+                    Button("导入补丁…") { historyTool = HistoryTool.openPatch() }
+                } label: { Image(systemName: "ellipsis.circle") }
+                .menuStyle(.borderlessButton).fixedSize()
+                .accessibilityLabel("挑选提交、找回提交或导入补丁")
+                .help("挑选提交、从本地记录找回提交、导入补丁")
             }.themedFont(.system(size: 12), points: 12).padding(.horizontal, 12).padding(.vertical, 8)
-                .help("输入时筛选已加载的提交；按回车搜索所选范围内全部提交的说明。")
+                .help(searchCode ? "按回车查找新增行或删除行包含这段代码的提交，区分大小写。" : "输入时筛选已加载的提交，按回车搜索所选范围内全部提交的说明。")
             Divider()
             if !model.history.isEmpty {
                 comparisonBar
@@ -234,7 +267,7 @@ struct HistoryView: View {
             return .handled
         }
         .onAppear {
-            focused = true; historyQuery = model.historySearch ?? ""
+            focused = true; historyQuery = model.historySearch ?? ""; searchCode = model.historyCodeSearch
             if PerfLog.measuringUI { PerfLog.historyInput = { historyQuery = $0 } }
         }
         .onDisappear { if PerfLog.measuringUI { PerfLog.historyInput = nil } }
@@ -312,12 +345,19 @@ struct HistoryView: View {
             }
             Text("\(model.history.count) 个提交").themedFont(.caption.weight(.medium), points: 10)
             if let search = model.historySearch {
-                Text("搜索「\(search)」").themedFont(.caption, points: 10).foregroundStyle(.secondary).lineLimit(1)
+                Text((model.historyCodeSearch ? "代码增删" : "搜索") + "「\(search)」").themedFont(.caption, points: 10).foregroundStyle(.secondary).lineLimit(1)
             } else if querying {
                 Text("筛选到 \(filteredCount) 个").themedFont(.caption, points: 10).foregroundStyle(.secondary)
             }
             if model.historyLoading { WaitingIndicator().controlSize(.mini) }
             Spacer()
+            Button { browsing = model.history.first { $0.id == model.selectedCommitID } } label: {
+                Image(systemName: "folder")
+            }
+            .buttonStyle(.plain).foregroundStyle(.secondary)
+            .disabled(model.selectedCommitID == nil)
+            .help("浏览这次提交的全部文件").accessibilityLabel("浏览这次提交的全部文件")
+            .accessibilityIdentifier("history-browse-files")
             if let head = model.snapshot?.head {
                 Button { historyQuery = ""; Task { await model.revealCommit(head) } } label: {
                     Image(systemName: "scope")
@@ -380,13 +420,15 @@ struct HistoryView: View {
     }
 
     private func historyEmptyMessage(querying: Bool) -> String {
-        if model.historySearch != nil { return "没有匹配的提交说明。" }
+        if model.historySearch != nil { return model.historyCodeSearch ? "没有添加或删除这段代码的提交。" : "没有匹配的提交说明。" }
         if querying { return "已加载的记录里没有匹配项。按回车搜索更早的提交。" }
         if model.historyComparison != nil, model.historyPath == nil { return "这一边没有独有的提交。" }
         return model.historyPath == nil ? "还没有提交记录。" : "当前分支没有改过这个文件的提交。"
     }
 
     @ViewBuilder private func rowMenu(_ commit: CommitNode) -> some View {
+        Button("浏览此版本的文件…") { browsing = commit }
+        Button("按顺序挑选多个提交…") { historyTool = .batch(filteredHistory, commit.id) }
         if model.compareBaseID == commit.id {
             Button("结束对比") { model.setCompareBase(nil) }
         } else {
@@ -439,10 +481,16 @@ struct HistoryView: View {
                                         onBranch: { startBranch(commit) })
                     }
                     Divider()
-                    ThemedSegmented(options: [(false, "按文件"), (true, "连续查看")], selection: $continuous)
-                        .controlSize(.small)
-                        .padding(.horizontal, 10).padding(.vertical, 5)
-                        .accessibilityIdentifier("history-diff-mode")
+                    HStack(spacing: 6) {
+                        ThemedSegmented(options: [(false, "按文件"), (true, "连续查看")], selection: $continuous)
+                            .controlSize(.small).accessibilityIdentifier("history-diff-mode")
+                        if detail.localComparison == nil && (model.compareBaseID == nil || model.compareBaseID == detail.id),
+                           let first = detail.files.first {
+                            Button("挑选文件…") { historyTool = .files(detail, model.selectedCommitFile ?? first.path) }
+                                .controlSize(.small).disabled(model.busy)
+                                .help("预览并将所选文件的改动放进工作区")
+                        }
+                    }.padding(.horizontal, 10).padding(.vertical, 5)
                     List(selection: Binding(get: { model.selectedCommitFile }, set: { path in
                         guard let file = detail.files.first(where: { $0.path == path }) else { return }
                         if continuous { model.selectedCommitFile = file.path }
@@ -452,17 +500,27 @@ struct HistoryView: View {
                             HStack(spacing: 6) {
                                 Text(file.status).themedFont(.caption2.monospaced().weight(.semibold), points: 10)
                                     .foregroundStyle(Self.statusColor(file.status)).frame(width: 14)
-                                Text(file.path).themedFont(.system(size: 12, design: .monospaced), points: 12)
-                                    .lineLimit(1).truncationMode(.middle)
+                                Text(file.displayPath).themedFont(.system(size: 12, design: .monospaced), points: 12)
+                                    .lineLimit(1).truncationMode(.middle).help(file.displayPath)
                             }
                             .tag(file.path)
                             .contextMenu {
                                 if model.historyPath != file.path {
                                     Button("只看这个文件的提交历史") { model.showFileHistory(file.path) }
                                 }
+                                let existsAtCommit = detail.localComparison == nil ? file.status != "D" : file.status != "A"
+                                if existsAtCommit {
+                                    Button("从此版本恢复部分代码…") {
+                                        let path = detail.localComparison == nil ? file.path : file.originalPath ?? file.path
+                                        partialRestore = .init(path: path, commit: detail.id)
+                                    }.disabled(model.busy)
+                                }
                                 if detail.localComparison == nil && (model.compareBaseID == nil || model.compareBaseID == detail.id) {
+                                    Button("挑选此文件的改动…") { historyTool = .files(detail, file.path) }.disabled(model.busy)
                                     Button("恢复成这次提交后的样子") { model.restoreFile(file.path, from: detail.id, side: .after) }.disabled(model.busy)
-                                    Button("恢复成这次提交前的样子") { model.restoreFile(file.path, from: detail.id, side: .before) }.disabled(model.busy)
+                                    if file.originalPath == nil {
+                                        Button("恢复成这次提交前的样子") { model.restoreFile(file.path, from: detail.id, side: .before) }.disabled(model.busy)
+                                    }
                                 }
                             }
                         }
@@ -522,7 +580,7 @@ struct HistoryView: View {
     }
 
     static func statusColor(_ status: String) -> Color {
-        switch status { case "A": return .green; case "D": return .red; case "M": return .orange; default: return .secondary }
+        switch status { case "A": return .green; case "D": return .red; case "M": return .orange; case "R": return .blue; default: return .secondary }
     }
 }
 

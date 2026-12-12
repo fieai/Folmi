@@ -5,7 +5,7 @@ import XCTest
 final class AppUpdateTests: XCTestCase {
     private func release(_ tag: String, draft: Bool = false, assets: [String]? = nil) -> [String: Any] {
         let dmg = "Folmi-\(tag)-macOS-arm64-SIGNED-NOT-NOTARIZED-BETA.dmg"
-        return ["tag_name": tag, "draft": draft, "prerelease": true, "html_url": "https://github.com/fieai/Folmi/releases/tag/\(tag)",
+        return ["tag_name": tag, "draft": draft, "prerelease": true, "html_url": "https://github.com/zctd-tech/Folmi/releases/tag/\(tag)",
                 "body": "## 下载\n\n表格\n\n## 这一版有什么\n\n- 新增 \(tag)\n",
                 "assets": (assets ?? [dmg, dmg + ".sha256"]).map { ["name": $0, "browser_download_url": "https://example.com/\($0)"] }]
     }
@@ -21,10 +21,12 @@ final class AppUpdateTests: XCTestCase {
     }
 
     func testPicksHighestCompleteReleaseIncludingPrereleases() throws {
+        XCTAssertEqual(AppUpdateCheck.releasesURL.absoluteString, "https://api.github.com/repos/zctd-tech/Folmi/releases?per_page=10")
         let list = [release("v0.7.0"), release("v0.9.0", draft: true), release("v0.10.0"),
                     release("v0.11.0", assets: ["Folmi-v0.11.0.dmg"]), release("nightly")]
         let newest = try XCTUnwrap(AppUpdateCheck.newestRelease(from: JSONSerialization.data(withJSONObject: list)))
         XCTAssertEqual(newest.version, "0.10.0")
+        XCTAssertEqual(newest.pageURL?.absoluteString, "https://github.com/zctd-tech/Folmi/releases/tag/v0.10.0")
         XCTAssertEqual(newest.dmgURL.lastPathComponent, "Folmi-v0.10.0-macOS-arm64-SIGNED-NOT-NOTARIZED-BETA.dmg")
         XCTAssertEqual(newest.checksumURL.lastPathComponent, newest.dmgURL.lastPathComponent + ".sha256")
         XCTAssertEqual(newest.notes, "- 新增 v0.10.0")

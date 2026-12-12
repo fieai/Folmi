@@ -14,7 +14,7 @@ struct AppRelease: Equatable, Sendable {
 }
 
 enum AppUpdateCheck {
-    static let releasesURL = URL(string: "https://api.github.com/repos/fieai/Folmi/releases?per_page=10")!
+    static let releasesURL = URL(string: "https://api.github.com/repos/zctd-tech/Folmi/releases?per_page=10")!
     /// Only the bundle ship.sh builds updates itself; preview builds and `swift run` never do.
     static let bundleIdentifier = "local.folmi.app"
 
@@ -30,8 +30,7 @@ enum AppUpdateCheck {
         return old.lexicographicallyPrecedes(new)
     }
 
-    /// Every release is a pre-release (内测版), so /releases/latest would skip them all: take the highest version
-    /// among those that have both files.
+    /// The release list includes prereleases. Only offer versions with both the installer and its checksum.
     static func newestRelease(from data: Data) -> AppRelease? {
         guard let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
         let releases = list.compactMap { item -> AppRelease? in

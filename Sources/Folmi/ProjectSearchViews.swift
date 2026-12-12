@@ -104,6 +104,8 @@ struct ProjectSearchPanel: View {
     @Binding var caseSensitive: Bool
     let onSearch: () -> Void
     let onOpen: (ProjectSearchHit) -> Void
+    var model: FolmiModel?
+    @State private var replacing: ProjectSearchResult?
 
     @FocusState private var searchFocused: Bool
     @State private var selectedHitID: String?
@@ -143,6 +145,11 @@ struct ProjectSearchPanel: View {
                     .themedFont(.system(size: 12, weight: .semibold, design: .monospaced), points: 12)
                     .help("区分大小写").accessibilityLabel("区分大小写")
                 Button("搜索") { selectedHitID = nil; onSearch() }.disabled(query.isEmpty)
+                if let model {
+                    Button("替换…") { replacing = result }
+                        .disabled(searching || hits.isEmpty || model.busy || model.snapshot == nil)
+                        .help("逐处预览并勾选，确认后替换工作区中的文字")
+                }
             }.padding(14)
             HStack(spacing: 7) {
                 if searching { WaitingIndicator().controlSize(.small); Text("搜索中…") }
@@ -184,6 +191,11 @@ struct ProjectSearchPanel: View {
         .onExitCommand { dismiss() }
         .onChange(of: query) { selectedHitID = nil }
         .onChange(of: caseSensitive) { selectedHitID = nil }
+        .sheet(item: $replacing) { matches in
+            if let model, let workspace = model.editorWorkspace {
+                ProjectReplaceSheet(model: model, workspace: workspace, result: matches)
+            }
+        }
         .onAppear { searchFocused = true }
     }
 

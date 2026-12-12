@@ -188,6 +188,7 @@ struct HistoryBranchList: View {
     @State private var opened: Set<String> = []
     @State private var closed: Set<String> = []
     @State private var sectionsCache = SectionsCache()
+    @State private var compareBranch: BranchOverview.Ref?
 
     private struct Group: Identifiable {
         let id: String
@@ -239,6 +240,12 @@ struct HistoryBranchList: View {
             }
         }
         .accessibilityIdentifier("history-branch-list")
+        .sheet(item: $compareBranch) { ref in
+            if let repository = model.repository {
+                BranchComparisonSheet(repository: repository, overview: overview, selected: ref, layout: model.diffLayout)
+                    .folmiSheetStyle()
+            }
+        }
     }
 
     @ViewBuilder private func sectionView(_ section: Section, shown: Set<String>, overview: BranchOverview,
@@ -350,6 +357,10 @@ struct HistoryBranchList: View {
     @ViewBuilder private func menu(_ ref: BranchOverview.Ref, isCurrent: Bool, inGraph: Bool) -> some View {
         Button("跳到这个提交") { model.revealHistoryRef(ref.ref) }
         Button("只看这个分支") { model.showOnlyHistoryRef(ref.ref) }
+        if ref.kind != .tag {
+            Button(!isCurrent && model.branchOverview.current != nil ? "与当前分支对比…" : "与其他分支对比…") { compareBranch = ref }
+                .disabled(!model.branchOverview.refs.contains { $0.kind != .tag && $0.ref != ref.ref })
+        }
         Button(inGraph ? "从提交图里去掉" : "在提交图里显示") { model.toggleHistoryRef(ref.ref) }
         if ref.kind == .local, !isCurrent {
             Divider()

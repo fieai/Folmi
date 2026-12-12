@@ -107,6 +107,7 @@ struct TreePane: View {
                                     onLoadFolder: model.loadTreeFolder,
                                     onNewFile: askNewFile(in:),
                                     onRename: askRename(_:), onDelete: { deletePath = $0 }, renameBlocker: model.renameBlocker,
+                                    workspace: model.editorWorkspace,
                                     expansion: expansion)
                     .id(model.repositoryURL?.path)
                 // One line: the count, then why it may be incomplete (the limit notice already says so).
@@ -203,6 +204,8 @@ struct ChangesPane: View {
     @State private var searchExpandedLargeFolders: [ChangeArea: Set<String>] = [:]
     @State private var stagedRows = ChangeListRowCache()
     @State private var workingRows = ChangeListRowCache()
+    @State private var stashSelection: Set<String> = []
+    @State private var patchTool: HistoryTool?
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -298,8 +301,7 @@ struct ChangesPane: View {
                                     moveAll: ("全部暂存", { model.stageFiles(working) }), busy: model.busy)
                     }
                 }
-                // Double-click opens the file. A tap gesture on each row would take single clicks on its text away from the
-                // list's selection, so the list's own primary action does it.
+                // Keep double-click and multi-selection with the native list.
                 .contextMenu(forSelectionType: String.self, menu: rowMenu) { tags in
                     if let (_, files) = files(for: tags), files.count == 1 { model.editPath(files[0].path) }
                 }
@@ -353,6 +355,14 @@ struct ChangesPane: View {
             CommitSection(model: model)
         }
         .task(id: model.repositoryURL) { await model.showGitHubStatusOnFirstChangesDisplay() }
+        .sheet(isPresented: Binding(get: { !stashSelection.isEmpty }, set: { if !$0 { stashSelection = [] } })) {
+            if let snapshot = model.snapshot {
+                SelectStashFiles(model: model, snapshot: snapshot, message: "", selected: stashSelection).folmiSheetStyle()
+            }
+        }
+        .sheet(item: $patchTool) { tool in
+            HistoryToolSheet(model: model, tool: tool).folmiSheetStyle()
+        }
         .onChange(of: model.fileSearch) { _, _ in
             searchCollapsedFolders.removeAll()
             searchExpandedLargeFolders.removeAll()
@@ -510,6 +520,7 @@ struct ChangesPane: View {
         let key = group.rawValue + ":" + file.id
         let selected = model.area == group && model.selectedFileIDs.contains(file.id)
         let browsing = model.content == .allChanges && model.reviewBrowsingFileKey == key
+        let reselect = selected && model.content == .editor && model.selectedFileIDs.count == 1
         let focused = model.paneLayout.focused == .changes
         let indent = grouped ? CGFloat(depth) * 16 + 15 : 0
         return FileChangeRow(file: file, area: group, counts: model.theme.style.instrument ? model.lineCounts[key] : nil,
@@ -519,6 +530,12 @@ struct ChangesPane: View {
             .padding(.vertical, model.theme.style.rowPadding)
             .background(ListHighlightSuppressor())
             .overlay(alignment: .trailing) {
+                if reselect {
+                    // A click on the only selected row doesn't generate a selection change.
+                    Button { model.selectFiles([file.id], in: group) } label: {
+                        Color.clear.contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityLabel("查看 \(file.path) 的差异")
+                }
                 if browsing {
                     Circle().fill(ThemeColor(token: .accent)).frame(width: 5, height: 5)
                         .offset(x: 7).allowsHitTesting(false).accessibilityHidden(true)
@@ -545,6 +562,13 @@ struct ChangesPane: View {
             } else {
                 Button("取消暂存\(count)") { model.unstageFiles(files) }.disabled(model.busy)
             }
+            Button("暂放所选\(count)…") { stashSelection = Set(files.map(\.path)) }
+                .disabled(model.busy || model.stashBlocker(workingOnly: false) != nil || files.contains(where: \.isSubmodule))
+                .help(model.stashBlocker(workingOnly: false) ?? "所选文件的工作区和暂存区改动一起暂放")
+            Button("导出所选文件或改动块…") { patchTool = .export(files, group) }
+                .disabled(model.busy || files.contains { $0.isConflict || $0.isSubmodule })
+                .help("可导出普通文件的补丁，冲突文件和子模块需先单独处理")
+            Button("导入补丁…") { patchTool = HistoryTool.openPatch() }.disabled(model.busy)
             Divider()
             Button(files.count > 1 ? "编辑这 \(files.count) 个文件" : "编辑") {
                 // Several rows in the menu are always the selection.
@@ -592,6 +616,8 @@ struct ChangesPane: View {
             return
         }
         let current = Set(model.selectedFileIDs.map { model.area.rawValue + ":" + $0 })
+        // When the first changed row appears, List echoes the selection made by the refresh.
+        if model.content == .editor, tags == current { return }
         let added = tags.subtracting(current)
         let group: ChangeArea = added.first.flatMap { ChangeArea(rawValue: String($0.prefix { $0 != ":" })) } ?? model.area
         let prefix = group.rawValue + ":"
@@ -768,6 +794,8 @@ struct CommitSection: View {
                     Text("已暂存 \(model.stagedCount) 个文件").themedFont(.callout.weight(.medium), points: 12)
                 }
                 Spacer()
+                ReviewCheckpointButton(model: model)
+                CommitGroupingButton(model: model)
                 // The message box opens under the button and the list above makes room, rather than jumping up.
                 Button {
                     withMotion(Motion.reveal) {

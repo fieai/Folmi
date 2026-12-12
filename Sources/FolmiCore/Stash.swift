@@ -125,7 +125,7 @@ extension GitRepository {
         }
     }
 
-    private func stashCommit(tree: String, parents: [String], message: String, git: GitProcess) throws -> String {
+    func stashCommit(tree: String, parents: [String], message: String, git: GitProcess) throws -> String {
         let args = ["-c", "user.name=Folmi", "-c", "user.email=folmi@localhost", "commit-tree", tree, "--no-gpg-sign"]
         return try git.run(args + parents.flatMap { ["-p", $0] } + ["-F", "-"], input: Data((message + "\n").utf8))
             .text.trimmingCharacters(in: .newlines)
@@ -253,7 +253,7 @@ extension GitRepository {
         return .stash(.store(object: id, message: Self.storedMessage(entry)))
     }
 
-    private func drop(_ id: String, git: GitProcess) throws {
+    func drop(_ id: String, git: GitProcess) throws {
         // Looked up again right before dropping: positions shift when entries come and go.
         guard let entry = try stashList(git).first(where: { $0.id == id }) else { return }
         _ = try git.run(["stash", "drop", "--quiet", "stash@{\(entry.index)}"])
@@ -272,7 +272,7 @@ extension GitRepository {
         try Self.readOnlyDiff(base: file.base, target: file.target, file: file.change, git: runner())
     }
 
-    private func stashedFiles(_ id: String, git: GitProcess) throws -> [StashedFile] {
+    func stashedFiles(_ id: String, git: GitProcess) throws -> [StashedFile] {
         guard !id.isEmpty, id.allSatisfy(\.isHexDigit) else { throw FolmiError.unsupported("无效的提交编号。") }
         let base = id + "^1", index = id + "^2"
         var files: [String: StashedFile] = [:]

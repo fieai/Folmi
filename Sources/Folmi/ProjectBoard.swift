@@ -13,6 +13,7 @@ final class ProjectBoard {
         var name: String
         var branch = ""
         var changes = 0
+        var conflicts = 0
         var unaccepted = 0
         var ahead: Int?
         var behind: Int?
@@ -25,6 +26,18 @@ final class ProjectBoard {
         /// Of the commits absent from remote branches, those already up for review on Gerrit.
         var inReview = 0
         var pending: Int { max(0, (unpushed ?? ahead ?? 0) - inReview) }
+        var gitStatus: String {
+            if error != nil { return "读取失败" }
+            if conflicts > 0 { return "有冲突" }
+            if (ahead ?? 0) > 0 && (behind ?? 0) > 0 { return "已分叉" }
+            if changes > 0 { return "有改动" }
+            if (behind ?? 0) > 0 { return "待拉取" }
+            if pending > 0 { return "待推送" }
+            if inReview > 0 { return "评审中" }
+            if ownCommits > 0 { return "独有提交" }
+            if upstream == nil { return "无上游" }
+            return isTrackingSynchronized ? "已同步" : "待检查"
+        }
         var hookEvent: AIEvent?
         var acpAttention: AgentAttention?
         var attention: AgentAttention? {
@@ -62,7 +75,7 @@ final class ProjectBoard {
     @ObservationIgnored private var acpReports: [String: AgentAttention] = [:]
     @ObservationIgnored private var snapshotRevision = 0
     @ObservationIgnored private var currentSnapshot: (path: String, snapshot: RepositorySnapshot, inReview: Int)?
-    @ObservationIgnored private var changedDuringRefresh: [String: (changes: Int, unaccepted: Int)] = [:]
+    @ObservationIgnored private var changedDuringRefresh: [String: (changes: Int, unaccepted: Int, conflicts: Int)] = [:]
     @ObservationIgnored private var pathReads: [String: Task<Void, Never>] = [:]
 
     func setRowsForTesting(_ rows: [Row]) { self.rows = rows }
@@ -82,6 +95,7 @@ final class ProjectBoard {
         row.branch = snapshot.branch; row.upstream = snapshot.upstream
         row.ahead = snapshot.ahead; row.behind = snapshot.behind; row.unpushed = snapshot.unpushed
         row.changes = snapshot.files.count; row.inReview = inReview
+        row.conflicts = snapshot.files.count(where: \.isConflict)
         row.unaccepted = snapshot.files.count(where: \.hasWorking)
     }
 
@@ -184,6 +198,7 @@ final class ProjectBoard {
                 if let counts = self.changedDuringRefresh[path] {
                     result[index].changes = counts.changes
                     result[index].unaccepted = counts.unaccepted
+                    result[index].conflicts = counts.conflicts
                 }
             }
             self.changedDuringRefresh.removeAll()
@@ -226,10 +241,11 @@ final class ProjectBoard {
             if self.currentSnapshot?.path == path, self.snapshotRevision != revision { return }
             var counts = Row(path: path, name: "")
             Self.parseStatus(text, into: &counts)
-            if self.refreshing { self.changedDuringRefresh[path] = (counts.changes, counts.unaccepted) }
-            if self.rows[index].changes != counts.changes || self.rows[index].unaccepted != counts.unaccepted {
+            if self.refreshing { self.changedDuringRefresh[path] = (counts.changes, counts.unaccepted, counts.conflicts) }
+            if self.rows[index].changes != counts.changes || self.rows[index].unaccepted != counts.unaccepted || self.rows[index].conflicts != counts.conflicts {
                 self.rows[index].changes = counts.changes
                 self.rows[index].unaccepted = counts.unaccepted
+                self.rows[index].conflicts = counts.conflicts
             }
         }
     }
@@ -240,7 +256,7 @@ final class ProjectBoard {
 
     @discardableResult
     static func parseStatus(_ text: String, into row: inout Row) -> String? {
-        row.changes = 0; row.unaccepted = 0
+        row.changes = 0; row.unaccepted = 0; row.conflicts = 0
         var head: String?
         var records = text.split(separator: "\0").makeIterator()
         while let record = records.next() {
@@ -254,6 +270,7 @@ final class ProjectBoard {
                 row.changes += 1; row.unaccepted += 1
             } else if record.hasPrefix("1 ") || record.hasPrefix("2 ") || record.hasPrefix("u ") {
                 row.changes += 1
+                if record.hasPrefix("u ") { row.conflicts += 1 }
                 if let y = record.dropFirst(3).first, y != "." && y != " " { row.unaccepted += 1 }
                 // In -z output a rename's old path is the next record, even if its name resembles a status line.
                 if record.hasPrefix("2 ") { _ = records.next() }
@@ -343,26 +360,32 @@ struct ProjectBoardList: View {
 /// ⌘⇧O: all projects and worktrees, who is working and what is waiting.
 struct ProjectOverviewSheet: View {
     let model: FolmiModel
+    @State private var git = false
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("项目总览").themedFont(.headline, points: 13)
+                ThemedSegmented(options: [(false, "动态"), (true, "Git 状态")], selection: $git)
                 if let updated = model.board.updated { Text("更新于 \(updated.formatted(date: .omitted, time: .shortened))").themedFont(.caption, points: 10).foregroundStyle(.secondary) }
                 Spacer()
                 Button("刷新") { model.board.refresh(projects: model.projects) }.disabled(model.gitStartupState.blocksGit)
                 Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
             }.padding(14)
-            Text("同步状态来自最近 fetch 的本地追踪分支；刷新只读取本地，不访问远端。")
+            Text("同步状态来自上次取回的记录。刷新只读取本地，点击数字可查看详情。")
                 .themedFont(.caption2, points: 10).foregroundStyle(.secondary).padding(.horizontal, 14).padding(.bottom, 10)
             Divider()
-            ScrollView {
-                ProjectBoardList(board: model.board, current: model.repositoryURL?.path) { row in
-                    dismiss(); model.openBoardRow(row)
-                }.padding(8)
+            if git {
+                ProjectGitTable(model: model)
+            } else {
+                ScrollView {
+                    ProjectBoardList(board: model.board, current: model.repositoryURL?.path) { row in
+                        dismiss(); model.openBoardRow(row)
+                    }.padding(8)
+                }
             }
         }
-        .frame(width: 560, height: 460)
+        .frame(width: min(900, (NSScreen.main?.visibleFrame.width ?? 1280) - 60), height: 520)
         .onAppear { if !model.gitStartupState.blocksGit { model.board.refresh(projects: model.projects) } }
     }
 }

@@ -7,6 +7,7 @@ import Foundation
 public enum UndoStep: Sendable, Equatable {
     /// Work-tree files as they were, including links and paths that did not exist.
     case worktree([WorktreeFile])
+    case linkedCheckout(WorktreeInfo, restore: Bool)
     /// Index entries as they were; `entry == nil` means the path was not in the index.
     case index([IndexSnapshot])
     /// Undo points `branch` (a full ref like `refs/heads/main`; nil: detached HEAD) at `restore` (nil: no commit
@@ -40,7 +41,7 @@ public enum UndoStep: Sendable, Equatable {
         case .index(let entries): return entries.map(\.path)
         case .move(let restore, let current): return [restore, current]
         case .trash(let path, _): return [path]
-        case .head, .reset, .stash, .ref, .renameBranch, .branchSwitch, .remote: return []
+        case .head, .reset, .stash, .ref, .renameBranch, .branchSwitch, .remote, .linkedCheckout: return []
         case .group(let steps): return steps.flatMap(\.paths)
         }
     }
@@ -106,6 +107,18 @@ extension GitRepository {
     /// The listed work-tree files as they are now. Large copies can be kept on disk for session-only undo.
     public func captureWorktree(_ paths: [String], allowLargeFiles: Bool = false) async throws -> UndoStep {
         .worktree(try Self.captureWorktreeFiles(paths, root: runner().directory, allowLargeFiles: allowLargeFiles))
+    }
+
+    /// The editor checks the disk bytes on save. Also check the index and the
+    /// displayed patch, so an edit cannot silently apply to a different comparison.
+    public func captureDiffEdit(_ diff: FileDiff) async throws -> UndoStep {
+        guard diff.area == .working, !diff.file.isConflict, !diff.isBinary, !diff.file.isSubmodule else {
+            throw FolmiError.unsupported("只能直接编辑工作区的文本差异。")
+        }
+        let fresh = try makeDiff(for: diff.file, area: .working)
+        guard fresh.snapshotFingerprint == diff.snapshotFingerprint, fresh.fingerprint == diff.fingerprint,
+              fresh.rawPatch == diff.rawPatch else { throw FolmiError.staleSnapshot }
+        return try await captureWorktree([diff.file.path])
     }
 
     private static func captureWorktreeFiles(_ paths: [String], root: URL, allowLargeFiles: Bool) throws -> [WorktreeFile] {
@@ -176,7 +189,7 @@ extension GitRepository {
         switch step {
         case .worktree(let files): return try await captureWorktree(files.map(\.path), allowLargeFiles: true)
         case .index(let entries): return try await captureIndex(entries.map(\.path))
-        case .head, .reset, .stash, .ref, .renameBranch, .branchSwitch, .move, .trash, .remote: return step
+        case .head, .reset, .stash, .ref, .renameBranch, .branchSwitch, .move, .trash, .remote, .linkedCheckout: return step
         case .group(let steps):
             var result: [UndoStep] = []
             for step in steps { result.append(try await recapture(step)) }
@@ -217,6 +230,7 @@ extension GitRepository {
     /// Restores what `step` recorded and returns the step that puts back what was there just before.
     public func undo(_ step: UndoStep) async throws -> UndoStep {
         switch step {
+        case let .linkedCheckout(info, restore): return try undoCheckout(info, restore: restore)
         case .worktree(let files):
             let root = try runner().directory
             let current = try files.map { try Self.readWorktreeFile($0.path, root: root, allowLargeFiles: true) }
@@ -297,8 +311,11 @@ extension GitRepository {
     }
 
     func restoreIndex(_ entries: [IndexSnapshot]) throws {
+        try Self.restoreIndex(entries, git: runner())
+    }
+
+    static func restoreIndex(_ entries: [IndexSnapshot], git: GitProcess) throws {
         guard !entries.isEmpty else { return }
-        let git = try runner()
         let format = try git.run(["rev-parse", "--show-object-format"]).text
         let zero = String(repeating: "0", count: format == "sha256\n" ? 64 : 40)
         let intents = entries.filter(\.intentToAdd)
@@ -396,12 +413,15 @@ extension GitRepository {
         guard case .index(let entries) = try await captureIndex(possibleIntents) else { throw FolmiError.staleSnapshot }
         let intents = entries.filter(\.intentToAdd)
         let intentPaths = Set(intents.map(\.path))
+        let untrackedMoves = Set(entries.filter { $0.mode == nil }.map(\.path))
         if files.contains(where: { intentPaths.contains($0.path) && $0.worktreeCode == "D" }) {
             throw FolmiError.unsupported("预添加的文件已删除，请先取消预添加。")
         }
         var tracked: Set<String> = [], untracked: Set<String> = []
         for file in files {
-            if file.isUntracked || intentPaths.contains(file.path) { untracked.insert(file.path) }
+            if file.isUntracked || intentPaths.contains(file.path) || (file.worktreeCode == "R" && untrackedMoves.contains(file.path)) {
+                untracked.insert(file.path)
+            }
             else { tracked.insert(file.path) }
             if file.worktreeCode == "R", let original = file.originalPath { tracked.insert(original) }
         }

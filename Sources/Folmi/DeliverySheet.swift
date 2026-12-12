@@ -279,6 +279,7 @@ struct DeliverySheet: View {
                 let summary = range.target == nil ? "本地历史 \(preview.count) 个提交"
                     : (preview.count == 0 ? "没有新增提交" : "\(gerrit ? "待送审" : "待推送") \(preview.count) 个提交")
                 TransferSummary(model: model, preview: preview, title: summary + " · " + destination, gerrit: gerrit)
+                if gerrit { ReviewDeltaButton(model: model, range: range, preview: preview) }
             } else if range == shownRange, let previewProblem {
                 Label("无法读取提交清单 · " + previewProblem, systemImage: "exclamationmark.circle")
                     .themedFont(.caption, points: 11).foregroundStyle(ThemeColor(token: .modified))

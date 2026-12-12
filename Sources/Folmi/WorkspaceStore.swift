@@ -58,6 +58,7 @@ struct ProjectPreferences: Codable, Identifiable, Equatable {
     var terminalSessionIDs: [String] = []
     /// Review progress: content keys of the changed lines already looked at (see `ReviewProgress`).
     var reviewedLines: [String] = []
+    var reviewCheckpoint: ReviewCheckpoint?
     /// The editor card's page last time (差异 / 编辑 / 全部改动 / 历史) and the change that was selected.
     var lastContent: String?
     var selectedChangePath: String?
@@ -106,6 +107,7 @@ struct ProjectPreferences: Codable, Identifiable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case rootPath, name, isDemo, environment, draftMessage, amendLast, deliveryProfiles, selectedProfileID, lastArea, editorTabs, selectedEditorPath, reviewComments, terminalTabs
         case terminalDirectories, terminalSessionIDs, reviewedLines, lastContent, selectedChangePath, largeRepository, largeRepositoryDeclined, reviewWatches
+        case reviewCheckpoint
         case editorColumns, terminalColumns, linkedProjects, launchCommands, launchCounts, lastDeliveryKind, customIcon
         case historyMode, historyRefs, historyBranchListHidden
     }
@@ -129,6 +131,7 @@ struct ProjectPreferences: Codable, Identifiable, Equatable {
         terminalDirectories = Array(((try? values.decodeIfPresent([String].self, forKey: .terminalDirectories)) ?? []).prefix(PTYProtocol.sessionLimit))
         terminalSessionIDs = Array(((try? values.decodeIfPresent([String].self, forKey: .terminalSessionIDs)) ?? []).prefix(PTYProtocol.sessionLimit))
         reviewedLines = Array(((try? values.decodeIfPresent([String].self, forKey: .reviewedLines)) ?? []).suffix(ReviewProgress.limit))
+        reviewCheckpoint = try? values.decodeIfPresent(ReviewCheckpoint.self, forKey: .reviewCheckpoint)
         lastContent = try? values.decodeIfPresent(String.self, forKey: .lastContent)
         selectedChangePath = try? values.decodeIfPresent(String.self, forKey: .selectedChangePath)
         largeRepository = (try? values.decodeIfPresent(Bool.self, forKey: .largeRepository)) ?? false

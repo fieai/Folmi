@@ -17,7 +17,7 @@ extension FolmiModel {
         defer { if historyRequest == request { historyLoading = false } }
         do {
             let requestedLimit = historyRequestedLimit
-            let path = historyPath, scope = historyScope, search = historySearch
+            let path = historyPath, scope = historyScope, search = historySearch, code = historyCodeSearch
             let comparison = historyComparison
             let hasHead: Bool? = snapshot?.head == nil ? nil : true
             let needsOverview: Bool
@@ -31,13 +31,13 @@ extension FolmiModel {
                 let overview = try await historyOverview(repository, trace: trace)
                 if overview != branchOverview { offset = 0 }
                 let loaded = try await repository.history(limit: requestedLimit - offset + 1 + (offset > 0 ? 1 : 0),
-                                                          path: path, scope: scope, search: search, skip: max(0, offset - 1),
+                                                          path: path, scope: scope, search: search, codeSearch: code, skip: max(0, offset - 1),
                                                           overview: overview, comparison: comparison, hasHead: hasHead, report: probe?.reporter)
                 loadedAndOverview = (loaded, overview)
             } else {
                 async let readOverview = historyOverview(repository, trace: trace)
                 let loaded = try await repository.history(limit: requestedLimit - offset + 1 + (offset > 0 ? 1 : 0),
-                                                          path: path, scope: scope, search: search, skip: max(0, offset - 1),
+                                                          path: path, scope: scope, search: search, codeSearch: code, skip: max(0, offset - 1),
                                                           hasHead: hasHead, report: probe?.reporter)
                 loadedAndOverview = (loaded, (try? await readOverview) ?? branchOverview)
             }
@@ -47,7 +47,7 @@ extension FolmiModel {
                 if loaded.first?.id != history.last?.id || overview != branchOverview {
                     offset = 0
                     loaded = try await repository.history(limit: requestedLimit + 1, path: path, scope: scope, search: search,
-                                                          overview: overview, comparison: comparison, hasHead: hasHead, report: probe?.reporter)
+                                                          codeSearch: code, overview: overview, comparison: comparison, hasHead: hasHead, report: probe?.reporter)
                 } else {
                     loaded.removeFirst()
                 }
@@ -70,7 +70,7 @@ extension FolmiModel {
                 return (layout, rowIndex, lanes, fields, indexed - start, ContinuousClock.now - indexed)
             }.value
             guard historyRequest == request, repositoryURL == root, historyPath == path, historyScope == scope,
-                  historySearch == search, historyComparison == comparison else { return }
+                  historySearch == search, historyCodeSearch == code, historyComparison == comparison else { return }
             PerfLog.uiPhase(trace, "graphLayout", elapsed: graphTime)
             PerfLog.uiPhase(trace, "searchIndex", elapsed: indexTime)
             PerfLog.uiPublished(trace)
@@ -95,7 +95,7 @@ extension FolmiModel {
             let commits = history
             let keep = selectedCommitID.flatMap { id in commits.contains { $0.id == id } ? id : nil }
             if let target = keep ?? commits.first(where: { $0.id == snapshot?.head })?.id ?? commits.first?.id {
-                if target != selectedCommitID || commitDetail == nil || refsChanged {
+                if target != selectedCommitID || commitDetail == nil || refsChanged || (code && search != nil && !appending) {
                     let detailsStarted = ContinuousClock.now
                     await selectCommit(target, debounce: false)
                     PerfLog.uiPhase(trace, "selectedDetail", since: detailsStarted)
@@ -135,7 +135,7 @@ extension FolmiModel {
         historyRequest = UUID(); commitRequest = UUID()
         historyComparison = comparison
         if comparison != nil { historyPath = nil }
-        historySearch = nil; compareBaseID = nil; historyLocalArea = nil
+        historySearch = nil; historyCodeSearch = false; compareBaseID = nil; historyLocalArea = nil
         history = []; historyFilterFields = []; historyRevision &+= 1
         historyHasMore = false; historyLoading = true; historyRequestedLimit = Self.historyLimit
         selectedCommitID = id; commitDetail = nil; selectedCommitFile = nil; commitFileDiff = nil
@@ -221,11 +221,12 @@ extension FolmiModel {
         updateProject(root) { $0.historyBranchListHidden = hidden }
     }
 
-    func searchHistory(_ query: String) {
+    func searchHistory(_ query: String, code: Bool = false) {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let search = term.isEmpty ? nil : term
-        guard historySearch != search else { return }
+        guard historySearch != search || historyCodeSearch != code else { return }
         historySearch = search
+        historyCodeSearch = code
         historyRequestedLimit = Self.historyLimit
         Task { await loadHistory() }
     }
@@ -278,6 +279,11 @@ extension FolmiModel {
             if let cached = commitDetails[key] { detail = cached }
             else if let comparing { detail = try await repository.compareDetail(base: comparing, target: id) }
             else { detail = try await repository.commitDetail(id) }
+            var preferred = previousFile
+            if historyCodeSearch, let search = historySearch, comparing == nil, historyPath == nil,
+               let matches = try? await repository.matchingCodeFiles(in: id, search: search) {
+                preferred = detail.files.first { matches.contains($0.path) }?.path ?? previousFile
+            }
             let abilities = await pendingAbilities
             guard commitRequest == request, repositoryURL == root else { return }
             if commitDetails.count >= 128, let victim = commitDetails.keys.first { commitDetails.removeValue(forKey: victim) }
@@ -287,7 +293,7 @@ extension FolmiModel {
                 historyAbilities[id] = abilities
             }
             selectedCommitAbilities = abilities
-            await displayCommit(detail, previousFile: previousFile, request: request)
+            await displayCommit(detail, previousFile: preferred, request: request)
         } catch { if commitRequest == request { report(error, title: "读取提交失败") } }
     }
 
@@ -370,7 +376,7 @@ extension FolmiModel {
     /// Undo must capture the paths the commit touched, even if a comparison shows a different set.
     func cachedCommitPaths(_ id: String) -> [String] {
         guard let detail = commitDetail, detail.id == id, compareBaseID == nil, detail.localComparison == nil else { return [] }
-        return detail.files.map(\.path)
+        return detail.files.flatMap(\.paths)
     }
 
     /// Revert or cherry-pick into the work tree, with git's message in the commit box: the result is reviewed and
@@ -380,7 +386,7 @@ extension FolmiModel {
         let paths = cachedCommitPaths(id)
         let title = kind == .revert ? "撤回提交 \(id.prefix(7))" : "挑选提交 \(id.prefix(7))"
         mutateUndoable(title, capture: {
-            let touched = paths.isEmpty ? try await repository.commitDetail(id).files.map(\.path) : paths
+            let touched = paths.isEmpty ? try await repository.commitDetail(id).files.flatMap(\.paths) : paths
             return .group([try await repository.captureIndex(touched), try await repository.captureWorktree(touched)])
         }) { [weak self] in
             let changed = try await repository.applyCommit(id, kind: kind, expectedFingerprint: state.fingerprint, intoWorkTree: true)
@@ -440,11 +446,12 @@ extension FolmiModel {
     }
 
     func createBranch(_ name: String, at id: String) {
-        guard let repository else { return }
+        guard let repository, let state = snapshot else { return }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        mutate("新建分支 \(trimmed)") {
-            try await repository.createBranch(trimmed, at: id)
-            return "已从 \(id.prefix(7)) 新建分支 \(trimmed)（没有切换过去）。"
+        mutateUndoable("新建分支 \(trimmed)") {
+            try await repository.createBranch(trimmed, at: id, expectedFingerprint: state.fingerprint)
+            return (.ref(ref: "refs/heads/" + trimmed, restore: nil, current: id),
+                    "已从 \(id.prefix(7)) 新建分支 \(trimmed)（没有切换过去）。")
         }
     }
 

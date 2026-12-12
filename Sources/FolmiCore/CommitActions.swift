@@ -86,13 +86,16 @@ extension GitRepository {
         }
     }
 
-    public func createBranch(_ name: String, at id: String) async throws {
+    public func createBranch(_ name: String, at id: String, expectedFingerprint: String? = nil) async throws {
         let git = try runner()
         let object = try self.verifiedCommit(id, git: git)
         let check = try git.run(["check-ref-format", "--branch", name], allowFailure: true)
-        guard check.status == 0, !name.hasPrefix("-") else { throw FolmiError.unsupported("「\(name)」不是有效的分支名。") }
+        guard check.status == 0, !name.hasPrefix("-"), check.text == name + "\n" else {
+            throw FolmiError.unsupported("「\(name)」不是有效的分支名。")
+        }
         let exists = try git.run(["rev-parse", "--verify", "--quiet", "refs/heads/" + name], allowFailure: true).status == 0
         guard !exists else { throw FolmiError.unsupported("分支「\(name)」已经存在。") }
+        if let expectedFingerprint { _ = try require(expectedFingerprint) }
         _ = try git.run(["branch", "--", name, object])
     }
 
@@ -100,7 +103,7 @@ extension GitRepository {
     public func compareDetail(base: String, target: String) async throws -> CommitDetail {
         try await read { git in
             let from = try self.verifiedCommit(base, git: git), to = try self.verifiedCommit(target, git: git)
-            var detail = try Self.comparisonDetail(to, files: Self.commitFiles(base: from, target: to, git: git), git: git)
+            var detail = try Self.comparisonDetail(to, files: Self.commitFiles(base: from, target: to, git: git, detectRenames: true), git: git)
             detail.comparisonBase = from
             detail.comparesCommits = true
             return detail
@@ -122,8 +125,12 @@ extension GitRepository {
                 throw FolmiError.unsupported("请先解决冲突，再对比暂存区。")
             }
             let from = try self.verifiedCommit(base, git: git)
-            let args = Self.diffArguments(area) + ["--name-status", "-z", from, "--"]
-            var files = try Self.parseChangedFiles(git.run(args).text)
+            let args = Self.diffArguments(area) + ["--find-renames", "--name-status", "-z", from, "--"]
+            let moves = area == .working ? snapshot.files.filter { $0.worktreeCode == "R" }.map(\.path) : []
+            var files = try Self.includingNewFiles(moves, git: git) { try Self.parseChangedFiles($0.run(args).text) }
+            for i in files.indices where files[i].status != "R" && moves.contains(files[i].path) {
+                files[i].untracked = true
+            }
             if area == .working {
                 // Git omits untracked files. A path removed from the index and recreated on disk
                 // is a single modification (or no change), never a deletion plus a second row.
@@ -154,10 +161,13 @@ extension GitRepository {
             if file.untracked {
                 bytes = try Self.untrackedDiff(file.path, base: file.status == "A" ? nil : base, git: git).stdout
             } else {
-                bytes = try git.run(Self.diffArguments(local.area) + [base, "--", file.path]).stdout
+                let additions = local.area == .working && file.status == "R" ? [file.path] : []
+                bytes = try Self.includingNewFiles(additions, git: git) {
+                    try $0.run(Self.diffArguments(local.area) + ["--find-renames", base, "--"] + file.paths).stdout
+                }
             }
             let new: FileVersion = local.area == .working ? .worktree(file.path) : .object(":" + file.path)
-            let versions = FileVersions(old: file.status == "A" ? nil : .object(base + ":" + file.path),
+            let versions = FileVersions(old: file.status == "A" ? nil : .object(base + ":" + (file.originalPath ?? file.path)),
                                         new: file.status == "D" ? nil : new)
             let key = [base, local.area.rawValue, local.fingerprint, file.path].joined(separator: "\0")
             return Self.readOnlyDiff(bytes: bytes, file: file, area: local.area, key: key, versions: versions)

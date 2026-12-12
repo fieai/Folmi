@@ -80,6 +80,7 @@ final class EditorWorkspace: ObservableObject {
                 readerTopLineByColumn[id] = nil
                 readerScrollToLineByColumn[id] = nil
                 editorScrollToLineByColumn[id] = nil
+                locateEditorLineByColumn[id] = nil
                 outlines[id] = nil
             }
         }
@@ -213,6 +214,7 @@ final class EditorWorkspace: ObservableObject {
     }
     var readerScrollToLineByColumn: [UUID: (Int) -> Void] = [:]
     var editorScrollToLineByColumn: [UUID: (String, Int) -> Void] = [:]
+    var locateEditorLineByColumn: [UUID: (String, Int) -> Void] = [:]
 
     func editingColumn(for documentID: String, beside column: UUID?) -> UUID? {
         let column = column ?? columns.activeID
@@ -231,10 +233,11 @@ final class EditorWorkspace: ObservableObject {
             readerScrollToLineByColumn[target.id]?(line)
         }
     }
-    func followReaderScroll(from column: UUID, documentID: String, line: Int) {
+    func followReaderScroll(from column: UUID, documentID: String, line: Int, moveCaret: Bool = false) {
         guard isReading(column: column), columns.columns.contains(where: { $0.id == column && $0.selected == documentID }) else { return }
         for target in columns.columns where target.id != column && target.selected == documentID && !isReading(column: target.id) {
-            editorScrollToLineByColumn[target.id]?(documentID, line)
+            if moveCaret { locateEditorLineByColumn[target.id]?(documentID, line) }
+            else { editorScrollToLineByColumn[target.id]?(documentID, line) }
         }
     }
     /// The outline beside Markdown files.
@@ -270,6 +273,8 @@ final class EditorWorkspace: ObservableObject {
     }
     private var formats: [String: Format] = [:]
     private var diskStamps: [String: FileStamp] = [:]
+    lazy var history = EditorHistory(root: root)
+    private var draftUndo: [String: (revision: UUID, document: EditorDocument, format: Format)] = [:]
 
     init(root: URL, markdownReading: Bool = true, singleFilePath: String? = nil) {
         defaultMarkdownReading = markdownReading
@@ -373,6 +378,23 @@ final class EditorWorkspace: ObservableObject {
         diskStamps[path] = FileStamp(metadata)
         documents.append(EditorDocument(id: path, path: path, text: "", originalText: "", fingerprint: Self.previewStamp(metadata), preview: kind))
         tabStates[path] = EditorTabState(path: path)
+    }
+
+    func comparisonSide(path: String) throws -> EditorComparison.Side {
+        guard singleFilePath == nil || singleFilePath == path else { throw FileEditorError.unsafePath }
+        if let draft = documents.first(where: { $0.id == path && $0.isDirty }) {
+            return .init(title: path + "（草稿）", path: path, content: .text(draft.text))
+        }
+        return try withFile(path: path) { fd, _ in
+            let metadata = try Self.regularFileStat(fd: fd)
+            let kind = FilePreviewKind(path: path)
+            if kind == nil, metadata.st_size <= Self.maximumBytes,
+               let text = Self.readerText(try Self.read(fd: fd).bytes) {
+                return .init(title: path, path: path, content: .text(text))
+            }
+            let url = root.appendingPathComponent(path)
+            return .init(title: path, path: path, content: .preview(url, kind ?? .file, Self.previewStamp(metadata)))
+        }
     }
 
     /// A preview tab is not read into memory; its size and modification time tell when the file changed.
@@ -733,6 +755,7 @@ final class EditorWorkspace: ObservableObject {
 
     private func removeDocument(at index: Int) {
         let id = documents.remove(at: index).id
+        draftUndo[id] = nil
         formats.removeValue(forKey: id)
         tabStates.removeValue(forKey: id)
         diskStamps[id] = nil
@@ -843,29 +866,80 @@ final class EditorWorkspace: ObservableObject {
             .replacingOccurrences(of: "\n", with: format.newline).utf8)
         if format.hasBOM { data.insert(contentsOf: [0xEF, 0xBB, 0xBF], at: 0) }
         guard data.count <= Self.maximumBytes else { throw FileEditorError.tooLarge }
-        do { try writeSave(document: document, data: data) }
+        do { try Self.writeSave(root: root, path: id, expected: document.fingerprint, data: data) }
         catch FileEditorError.changedOnDisk {
             saveConflictPath = id
             throw FileEditorError.changedOnDisk
         }
         documents[index].originalText = documents[index].text
         documents[index].fingerprint = Self.fingerprint(data)
+        draftUndo[id] = nil
+        do { try history.saved(path: id, before: document.originalText, after: document.text) }
+        catch { showNotice("文件已保存，但本地历史未写入。\(error.localizedDescription)") }
     }
 
     func saveConflict(for id: String) -> EditorSaveConflict? {
         guard let document = documents.first(where: { $0.id == id && $0.isDirty }) else { return nil }
         do {
-            return EditorSaveConflict(path: id, draft: document.text, disk: try readText(id).text, diskError: nil)
+            let disk = try readText(id)
+            return EditorSaveConflict(path: id, draft: document.text, disk: disk.text, diskError: nil,
+                                      base: document.originalText, diskFingerprint: disk.fingerprint, revision: document.textRevision)
         } catch {
             return EditorSaveConflict(path: id, draft: document.text, disk: nil, diskError: error.localizedDescription)
         }
     }
 
-    private func writeSave(document: EditorDocument, data: Data) throws {
-        try withFile(path: document.id) { fd, parentFD in
+    func acceptMerge(_ conflict: EditorSaveConflict, text: String) throws {
+        guard !EditorDraftMerge.unresolved(text) else { throw FolmiError.unsupported("请先处理合并标记。") }
+        guard let revision = conflict.revision, let fingerprint = conflict.diskFingerprint else { throw FileEditorError.changedOnDisk }
+        try replaceDraft(id: conflict.path, revision: revision, fingerprint: fingerprint, text: text)
+        saveConflictPath = nil
+    }
+
+    func restoreHistory(_ document: EditorDocument, version: EditorHistory.Version) throws {
+        guard try history.versions(document.id).contains(version) else { throw FolmiError.unsupported("历史记录已变化，请重新选择。") }
+        try replaceDraft(id: document.id, revision: document.textRevision, fingerprint: document.fingerprint, text: version.text)
+    }
+
+    private func replaceDraft(id: String, revision: UUID, fingerprint: String, text: String) throws {
+        guard let index = documents.firstIndex(where: { $0.id == id }), documents[index].textRevision == revision,
+              let format = formats[id] else { throw FolmiError.unsupported("编辑内容已经变化，请重新打开对比。") }
+        guard text.utf8.count <= Self.maximumBytes else { throw FileEditorError.tooLarge }
+        guard !text.contains("\0") else { throw FileEditorError.unsupportedText }
+        let disk = try withFile(path: id) { fd, _ in try Self.read(fd: fd) }
+        guard Self.fingerprint(disk.bytes) == fingerprint else { throw FileEditorError.changedOnDisk }
+        let (diskText, diskFormat) = try Self.decode(disk.bytes)
+        guard !diskFormat.mixedNewlines else { throw FileEditorError.mixedLineEndings }
+        let previous = documents[index]
+        var updated = previous
+        updated.originalText = diskText
+        updated.fingerprint = fingerprint
+        updated.text = text
+        pinTab(id)
+        formats[id] = diskFormat
+        diskStamps[id] = FileStamp(disk.metadata)
+        draftUndo[id] = (updated.textRevision, previous, format)
+        documents[index] = updated
+        showNotice("已放入编辑器，可在「更多」里撤回。")
+    }
+
+    func canUndoDraftChange(_ document: EditorDocument) -> Bool {
+        draftUndo[document.id]?.revision == document.textRevision
+    }
+
+    func undoDraftChange(_ document: EditorDocument) {
+        guard let index = documents.firstIndex(where: { $0.id == document.id }),
+              let undo = draftUndo[document.id], undo.revision == documents[index].textRevision else { return }
+        draftUndo[document.id] = nil
+        formats[document.id] = undo.format
+        documents[index] = undo.document
+    }
+
+    nonisolated private static func writeSave(root: URL, path: String, expected: String, data: Data) throws {
+        try withFile(root: root, path: path) { fd, parentFD in
             let before = try Self.read(fd: fd)
-            guard Self.fingerprint(before.bytes) == document.fingerprint else { throw FileEditorError.changedOnDisk }
-            let filename = try safeComponents(document.id).last!
+            guard Self.fingerprint(before.bytes) == expected else { throw FileEditorError.changedOnDisk }
+            let filename = try safeComponents(path, root: root).last!
             let temporaryName = ".folmi-save-\(UUID().uuidString)"
             let temporaryFD = openat(parentFD, temporaryName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
             guard temporaryFD >= 0 else { throw Self.systemError() }
@@ -889,8 +963,8 @@ final class EditorWorkspace: ObservableObject {
                   latest.metadata.st_ino == before.metadata.st_ino,
                   current.metadata.st_dev == before.metadata.st_dev,
                   current.metadata.st_ino == before.metadata.st_ino,
-                  Self.fingerprint(latest.bytes) == document.fingerprint,
-                  Self.fingerprint(current.bytes) == document.fingerprint else { throw FileEditorError.changedOnDisk }
+                  Self.fingerprint(latest.bytes) == expected,
+                  Self.fingerprint(current.bytes) == expected else { throw FileEditorError.changedOnDisk }
             guard renameat(parentFD, temporaryName, parentFD, filename) == 0 else { throw Self.systemError() }
         }
     }
@@ -962,7 +1036,7 @@ final class EditorWorkspace: ObservableObject {
         return DiskFile(bytes: data, metadata: metadata)
     }
 
-    private func write(_ data: Data, fd: Int32) throws {
+    nonisolated private static func write(_ data: Data, fd: Int32) throws {
         try data.withUnsafeBytes { bytes in
             guard let base = bytes.baseAddress else { return }
             var offset = 0
@@ -1001,5 +1075,96 @@ final class EditorWorkspace: ObservableObject {
 
     nonisolated private static func systemError() -> FileEditorError {
         .io(String(cString: strerror(errno)))
+    }
+}
+
+extension EditorWorkspace {
+    struct Replacement: Sendable {
+        let path: String
+        let before: Data
+        let after: Data
+        let permissions: Int
+    }
+
+    /// Disk hits include a BOM and CRLF in their UTF-16 offsets. Hits from open tabs use the normalized buffer.
+    /// Build every replacement before touching any file, including those not tracked by Git.
+    nonisolated static func prepareReplacements(root: URL, result: ProjectSearchResult, selected: Set<String>,
+                                               replacement: String) throws -> [Replacement] {
+        let hits = result.hits.filter { selected.contains($0.id) }
+        guard !hits.isEmpty, hits.count == selected.count, !result.query.isEmpty else { throw FolmiError.invalidSelection }
+        guard !replacement.contains("\0") else { throw FileEditorError.unsupportedText }
+        let byFile = Dictionary(grouping: hits, by: \.path)
+        let limit = ProjectTextSearch.Limits.default.maximumTotalBytes
+        guard replacement.utf8.count <= limit / hits.count else { throw FileEditorError.tooLarge }
+        var output: [Replacement] = []
+        var total = 0
+        for path in byFile.keys.sorted() {
+            let disk = try withFile(root: root, path: path) { fd, _ in try read(fd: fd) }
+            let (normalized, format) = try decode(disk.bytes)
+            guard !format.mixedNewlines else { throw FileEditorError.mixedLineEndings }
+            let fromEditor = result.openFingerprints[path] != nil
+            if let expected = result.openFingerprints[path], fingerprint(disk.bytes) != expected { throw FolmiError.staleSnapshot }
+            let source = fromEditor ? normalized : String(decoding: disk.bytes, as: UTF8.self)
+            guard Data(SHA256.hash(data: Data(source.utf8))) == result.sourceDigests[path] else { throw FolmiError.staleSnapshot }
+            let mutable = NSMutableString(string: source)
+            let text = replacement.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            let inserted = fromEditor ? text : text.replacingOccurrences(of: "\n", with: format.newline)
+            let options: NSString.CompareOptions = result.caseSensitive ? [.literal] : [.literal, .caseInsensitive]
+            var upper = mutable.length
+            for hit in (byFile[path] ?? []).reversed() {
+                guard hit.range.location >= 0, hit.range.length > 0, NSMaxRange(hit.range) <= upper,
+                      (fromEditor || !format.hasBOM || hit.range.location > 0),
+                      mutable.range(of: result.query, options: options, range: hit.range) == hit.range else {
+                    throw FolmiError.staleSnapshot
+                }
+                mutable.replaceCharacters(in: hit.range, with: inserted)
+                guard mutable.length <= maximumBytes else { throw FileEditorError.tooLarge }
+                upper = hit.range.location
+            }
+            var resultText = mutable as String
+            if fromEditor {
+                resultText = resultText.replacingOccurrences(of: "\n", with: format.newline)
+                if format.hasBOM { resultText = "\u{FEFF}" + resultText }
+            }
+            let after = Data(resultText.utf8)
+            guard after.count <= maximumBytes else { throw FileEditorError.tooLarge }
+            total += after.count
+            guard total <= limit else { throw FolmiError.unsupported("替换结果超过 64 MiB，请分批替换。") }
+            if after != disk.bytes {
+                output.append(Replacement(path: path, before: disk.bytes, after: after,
+                                          permissions: Int(disk.metadata.st_mode & 0o7777)))
+            }
+        }
+        guard !output.isEmpty else { throw FolmiError.unsupported("所选文字与替换内容完全相同。") }
+        return output
+    }
+
+    func checkReplacementDrafts(_ paths: Set<String>) throws {
+        guard singleFilePath == nil else { throw FileEditorError.unsafePath }
+        if let dirty = documents.first(where: { paths.contains($0.id) && $0.isDirty }) {
+            throw FolmiError.unsupported("「\(dirty.path)」有未保存的内容，请保存后重新搜索，或取消勾选该文件。")
+        }
+    }
+
+    nonisolated static func applyReplacements(root: URL, files: [Replacement]) throws -> UndoStep {
+        var written: [Replacement] = []
+        do {
+            for file in files {
+                try writeSave(root: root, path: file.path, expected: fingerprint(file.before), data: file.after)
+                written.append(file)
+            }
+        } catch {
+            // Only roll back our own bytes. Never overwrite a subsequent edit by another process.
+            var changed: [String] = []
+            for file in written.reversed() {
+                do { try writeSave(root: root, path: file.path, expected: fingerprint(file.after), data: file.before) }
+                catch { changed.append(file.path) }
+            }
+            if !changed.isEmpty {
+                throw FolmiError.unsupported("替换中断，以下文件又有变化或无法恢复，请检查工作区。\n" + changed.joined(separator: "\n"))
+            }
+            throw error
+        }
+        return .worktree(files.map { WorktreeFile(path: $0.path, data: $0.before, permissions: $0.permissions) })
     }
 }

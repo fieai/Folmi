@@ -335,6 +335,10 @@ struct ProjectFileTreeView: View {
     var onRename: ((String) -> Void)?
     var onDelete: ((String) -> Void)?
     var renameBlocker: ((String) -> String?)?
+    var workspace: EditorWorkspace?
+    @State private var comparisonStart: String?
+    @State private var comparison: EditorComparison?
+    @State private var comparisonError: String?
     @State private var hovered: String?
     /// The row last clicked, file or folder: what Return renames and ⌘⌫ deletes. Follows the open file.
     @State private var selection: String?
@@ -350,6 +354,21 @@ struct ProjectFileTreeView: View {
             Button("打开") { onOpen(node.path) }
             if changed, let onShowChanges { Button("看改动") { onShowChanges(node.path) } }
             if let onShowHistory { Button("看这个文件的提交历史") { onShowHistory(node.path) } }
+            if let workspace {
+                if comparisonStart == node.path {
+                    Button("取消选为对比起点") { comparisonStart = nil }
+                } else {
+                    if let first = comparisonStart {
+                        Button("与「\(first)」对比…") {
+                            do {
+                                comparison = try EditorComparison(first: workspace.comparisonSide(path: first),
+                                                                  second: workspace.comparisonSide(path: node.path))
+                            } catch { comparisonError = error.localizedDescription }
+                        }
+                    }
+                    Button("选为对比起点") { comparisonStart = node.path }
+                }
+            }
             if let root { Button("快速查看") { QuickLookPreview.shared.toggle(root.appendingPathComponent(node.path)) } }
             Divider()
         }
@@ -406,6 +425,10 @@ struct ProjectFileTreeView: View {
                 return .handled
             }
         }
+        .sheet(item: $comparison) { EditorComparisonSheet(comparison: $0) }
+        .alert("无法对比文件", isPresented: Binding(get: { comparisonError != nil }, set: { if !$0 { comparisonError = nil } })) {
+            Button("知道了", role: .cancel) {}
+        } message: { Text(comparisonError ?? "") }
     }
 
     static func adjacentFile(in rows: [ProjectFileNode], from selection: String?, forward: Bool) -> String? {

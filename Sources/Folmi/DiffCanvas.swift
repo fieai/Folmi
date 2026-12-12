@@ -73,6 +73,7 @@ final class DiffRowsCanvas: NSView {
     var showsCheckboxes = true { didSet { if showsCheckboxes != oldValue { redrawAll() } } }
     var onToggle: ((Int) -> Void)?
     var onEditPoint: ((Int) -> Void)?
+    var onInlineEdit: ((Int) -> Void)?
     var searchHit: DiffSearchHit? {
         didSet {
             guard searchHit != oldValue else { return }
@@ -241,6 +242,13 @@ final class DiffRowsCanvas: NSView {
         let side = side(atX: point.x)
         let local = point.x - columnOrigin(side)
         return (row, side, local >= 0 && local < DiffCanvasMetrics.checkboxWidth)
+    }
+
+    func editInline(at point: NSPoint) {
+        guard let hit = hit(point), !hit.inCheckbox, unified || hit.side == 1,
+              let cell = cell(row: hit.row, side: hit.side), cell.line.kind != .deletion,
+              let line = cell.lineNumber else { return }
+        onInlineEdit?(line)
     }
 
     func toggle(at point: NSPoint) {
@@ -422,7 +430,9 @@ final class DiffRowsPainter: NSView {
         return canvas.convert(event.locationInWindow, from: nil)
     }
     override func mouseDown(with event: NSEvent) {
-        if let point = canvasPoint(event) { canvas?.toggle(at: point) }
+        guard let point = canvasPoint(event) else { return }
+        if event.clickCount == 2, canvas?.hit(point)?.inCheckbox == false { canvas?.editInline(at: point) }
+        else { canvas?.toggle(at: point) }
     }
     override func menu(for event: NSEvent) -> NSMenu? {
         canvasPoint(event).flatMap { canvas?.menu(at: $0) }
@@ -456,6 +466,7 @@ struct DiffRowsView: NSViewRepresentable {
     var previewLines: Set<Int>?
     let onToggle: (Int) -> Void
     var onEditPoint: ((Int) -> Void)?
+    var onInlineEdit: ((Int) -> Void)?
 
     func makeNSView(context: Context) -> DiffRowsCanvas { DiffRowsCanvas(frame: .zero) }
     func updateNSView(_ canvas: DiffRowsCanvas, context: Context) {
@@ -468,6 +479,7 @@ struct DiffRowsView: NSViewRepresentable {
         canvas.searchHit = searchHit
         canvas.onToggle = onToggle
         canvas.onEditPoint = onEditPoint
+        canvas.onInlineEdit = onInlineEdit
         canvas.window?.invalidateCursorRects(for: canvas)
     }
 }

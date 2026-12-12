@@ -1,4 +1,5 @@
 import Darwin
+import CryptoKit
 import Foundation
 import FolmiCore
 
@@ -114,12 +115,17 @@ struct ProjectSearchContextLine: Identifiable, Equatable, Sendable {
     var id: Int { line }
 }
 
-struct ProjectSearchResult: Sendable {
+struct ProjectSearchResult: Sendable, Identifiable {
+    let id = UUID()
     let hits: [ProjectSearchHit]
     /// Files completely read, or supplied as open documents, including unsupported text skipped afterward.
     let scannedFiles: Int
     let isTruncated: Bool
     let notice: String?
+    var sourceDigests: [String: Data] = [:]
+    var openFingerprints: [String: String] = [:]
+    var query = ""
+    var caseSensitive = false
 }
 
 enum ProjectSearchError: Error, LocalizedError {
@@ -201,6 +207,7 @@ enum ProjectTextSearch {
             return (path, parts)
         }
         var hits: [ProjectSearchHit] = []
+        var sourceDigests: [String: Data] = [:]
         var scannedFiles = 0
         var visitedFiles = 0
         var totalBytes = 0
@@ -325,6 +332,7 @@ enum ProjectTextSearch {
                                              column: max(1, match.location - starts[lineIndex] + 1 - firstLineBOM),
                                              range: match, context: context))
                 fileHits += 1
+                if fileHits == 1 { sourceDigests[path] = Data(SHA256.hash(data: Data(text.utf8))) }
                 let next = NSMaxRange(match)
                 searchRange = NSRange(location: next, length: string.length - next)
             }
@@ -336,7 +344,8 @@ enum ProjectTextSearch {
         if skippedUnavailable > 0 { addNotice("跳过 \(skippedUnavailable) 个链接、非普通或不可读文件") }
         if skippedChanged > 0 { addNotice("跳过 \(skippedChanged) 个搜索时发生变化的文件，可重新搜索") }
         return ProjectSearchResult(hits: hits, scannedFiles: scannedFiles, isTruncated: isTruncated,
-                                   notice: notices.isEmpty ? nil : notices.joined(separator: "；"))
+                                   notice: notices.isEmpty ? nil : notices.joined(separator: "；"),
+                                   sourceDigests: sourceDigests, query: query, caseSensitive: caseSensitive)
     }
 
     private static func openFile(rootDescriptor: Int32, components: [String]) -> Int32? {

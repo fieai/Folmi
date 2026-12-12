@@ -34,24 +34,38 @@ extension FolmiModel {
         else { open(URL(fileURLWithPath: status.info.path)) }
     }
 
-    /// `git worktree remove` for each, one after another; stops at the first refusal. Branches stay, and a worktree
+    func checkoutInUse(_ info: WorktreeInfo) -> String? {
+        let path = RailEntry.canonical(info.path)
+        if editors.contains(where: { RailEntry.canonical($0.key) == path && $0.value.hasUnsavedChanges }) {
+            return "这个工作树还有未保存的编辑草稿，请先保存。"
+        }
+        if let project = projects.first(where: { RailEntry.canonical($0.rootPath) == path }) {
+            do {
+                let sessions = try backgroundTerminals(in: project.rootPath)
+                if sessions.contains(where: { $0.runningProgram != nil }) ||
+                    terminals[project.rootPath, default: []].contains(where: { $0.runningProgram != nil }) {
+                    return "这个工作树的终端还有程序在运行，请先结束程序。"
+                }
+            } catch { return error.localizedDescription }
+        }
+        return nil
+    }
+
+    /// Remove each worktree in order, stopping at the first refusal. Branches stay, and a worktree
     /// that was opened as a project leaves the project list too.
-    func removeWorktrees(_ list: [WorktreeStatus]) {
+    func removeWorktrees(_ list: [WorktreeStatus], mergedInto head: String? = nil, expectedFingerprint: String? = nil) {
         guard !busy, let repository, !list.isEmpty else { return }
-        busy = true
-        Task {
-            var removed = 0
-            var failure: Error?
+        mutate("清理工作树") { [self] in
             for status in list {
-                do { try await repository.removeWorktree(status) } catch { failure = error; break }
-                removed += 1
+                if let reason = checkoutInUse(status.info) { throw FolmiFailure(message: reason) }
+                let undo = try await repository.removeWorktree(status, mergedInto: head, expectedFingerprint: expectedFingerprint)
+                pushUndo("清理工作树「\(status.info.title)」", undo)
                 let key = RailEntry.canonical(status.info.path)
                 if let listed = projects.first(where: { RailEntry.canonical($0.rootPath) == key }) { forgetProject(listed.rootPath) }
             }
-            busy = false
-            if let failure { report(failure, title: "清理工作树失败") }
-            if removed > 0 { record("清理工作树", "删掉了 \(removed) 个工作树的文件夹，分支都还在。") }
-            await loadWorktrees(force: true)
+            return "已清理 \(list.count) 个工作树，分支保留。⌥⌘Z 可逐个恢复检出目录。"
+        } after: {
+            Task { await self.loadWorktrees(force: true) }
         }
     }
 }
@@ -141,6 +155,7 @@ struct WorktreesSheet: View {
     @Bindable var model: FolmiModel
     @Environment(\.dismiss) private var dismiss
     @State private var confirming: [WorktreeStatus]?
+    @State private var reviewing: WorktreeStatus?
 
     var body: some View {
         let others = model.otherWorktrees
@@ -172,8 +187,14 @@ struct WorktreesSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 560, height: 480)
+        .frame(width: 640, height: 480)
         .task { await model.loadWorktrees(force: true) }
+        .sheet(item: $reviewing) { status in
+            if let repository = model.repository {
+                WorktreeReviewSheet(model: model, repository: repository, source: status)
+                    .environment(\.gitRepository, repository).folmiSheetStyle()
+            }
+        }
         .confirmationDialog(confirmTitle, isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
                             presenting: confirming) { list in
             Button(list.count == 1 ? "清理" : "清理 \(list.count) 个", role: .destructive) { model.removeWorktrees(list) }
@@ -223,6 +244,10 @@ struct WorktreesSheet: View {
             if status.canRemove {
                 Button("清理") { confirming = [status] }.controlSize(.small).disabled(model.busy)
                     .help("删掉这个文件夹（git worktree remove），分支保留")
+            }
+            if status.info.head != nil, model.snapshot?.head != nil {
+                Button("验收…") { reviewing = status }.controlSize(.small).disabled(model.busy || status.unreadable)
+                    .help("比较提交和文件，预判冲突，合并后单独确认清理")
             }
             Button("打开") { model.openWorktree(status) }.controlSize(.small).disabled(model.busy)
                 .help("在 Folmi 里打开这个文件夹，验收它的改动")

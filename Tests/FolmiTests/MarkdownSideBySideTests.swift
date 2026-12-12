@@ -245,6 +245,14 @@ final class MarkdownSideBySideTests: XCTestCase {
         XCTAssertEqual(finalReaderY, readerY)
         XCTAssertEqual(textView.selectedRange(), selection)
         XCTAssertTrue(window.firstResponder === textView)
+        // Only an explicit click moves the caret. A source click reveals that block in the reader.
+        _ = try await web.evaluateJavaScript("""
+            document.querySelector('#doc [data-line="132"]').dispatchEvent(new MouseEvent('click',{bubbles:true,detail:1}))
+            """)
+        try await eventually { textView.selectedRange().location == updatedStarts[132] }
+        XCTAssertTrue(window.firstResponder === textView)
+        (textView as? EditorTextView)?.sourceClicked?(updatedStarts[168])
+        try await eventually { workspace.readerTopLineByColumn[right]?["doc.md"] == 168 }
         // Bringing an inactive reader forward also leaves the editor's keyboard focus alone.
         workspace.setReading(false, column: right)
         try await Task.sleep(nanoseconds: 300_000_000)

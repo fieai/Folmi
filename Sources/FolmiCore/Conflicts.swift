@@ -55,6 +55,29 @@ public struct ConflictFile: Sendable, Equatable {
 
     public enum Choice: Sendable, Equatable { case ours, theirs, oursThenTheirs, theirsThenOurs }
 
+    /// Untouched blocks keep their markers. The closing marker's newline separates
+    /// this block from the next line of source, even when the user typed no return.
+    public func resolving(_ results: [Int: String]) throws -> String {
+        guard !results.isEmpty, Set(results.keys).isSubset(of: Set(blocks.map(\.index))) else {
+            throw FolmiError.invalidSelection
+        }
+        return try segments.map { segment -> String in
+            switch segment {
+            case .text(let text): return text
+            case .conflict(let block):
+                guard let draft = results[block.index] else { return block.raw }
+                guard !draft.contains("\0"), !Self.lines(draft).contains(where: { line in
+                    let value = line.trimmingCharacters(in: .newlines)
+                    return value == "=======" || value.hasPrefix("<<<<<<<") || value.hasPrefix(">>>>>>>") || value.hasPrefix("|||||||")
+                }) else { throw FolmiError.unsupported("第 \(block.index + 1) 处还有冲突标记或无效字符。") }
+                let newline = block.raw.hasSuffix("\r\n") ? "\r\n" : "\n"
+                var text = draft.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\n", with: newline)
+                if !text.isEmpty, text.utf8.last != 10, block.raw.utf8.last == 10 { text += newline }
+                return text
+            }
+        }.joined()
+    }
+
     /// The file text with block `index` settled; nil when there is no such block.
     public func resolving(_ index: Int, with choice: Choice) -> String? {
         guard blocks.contains(where: { $0.index == index }) else { return nil }
@@ -132,7 +155,7 @@ public struct ConflictBlock: Sendable, Equatable, Identifiable {
     }
 
     private static func joined(_ first: String, _ second: String) -> String {
-        guard !first.isEmpty, !first.hasSuffix("\n") else { return first + second }
+        guard !first.isEmpty, first.utf8.last != 10 else { return first + second }
         return first + "\n" + second
     }
 }
@@ -164,6 +187,24 @@ extension GitRepository {
             settled = value
         } else { settled = expected.resolvingAll(with: choice) }
         try Self.writeWorktreeFile(WorktreeFile(path: path, data: Data(settled.utf8), permissions: before.permissions), root: root)
+    }
+
+    public func saveConflictResults(_ path: String, results: [Int: String], expected: ConflictFile,
+                                    expectedFingerprint: String) async throws -> UndoStep {
+        let state = try require(expectedFingerprint)
+        guard state.files.contains(where: { $0.path == path && $0.isConflict }) else { throw FolmiError.staleSnapshot }
+        let root = try runner().directory
+        let before = try Self.readWorktreeFile(path, root: root)
+        let original = expected.segments.map { segment in
+            switch segment {
+            case .text(let text): return text
+            case .conflict(let block): return block.raw
+            }
+        }.joined()
+        guard before.data == Data(original.utf8) else { throw FolmiError.staleSnapshot }
+        let text = try expected.resolving(results)
+        try Self.writeWorktreeFile(WorktreeFile(path: path, data: Data(text.utf8), permissions: before.permissions), root: root)
+        return .worktree([before])
     }
 
     /// Stages a conflicted file once no markers are left in it; that is what tells git it is resolved.

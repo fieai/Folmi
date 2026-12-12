@@ -424,6 +424,10 @@ struct MarkdownReaderView: NSViewRepresentable {
             let workspace = parent.workspace, id = parent.documentID
             guard path == id, pendingRender == nil || type == "top" else { return }
             switch type {
+            case "locate":
+                if let line = body["line"] as? Int, line >= 0 {
+                    workspace.followReaderScroll(from: parent.columnID, documentID: id, line: line, moveCaret: true)
+                }
             case "link":
                 if let line = body["fromLine"] as? Int { workspace.noteReaderLocation(line, in: id, column: parent.columnID) }
                 if let href = body["href"] as? String { workspace.followLink(href, from: id) }
@@ -906,7 +910,11 @@ enum MarkdownReaderPage {
       const box=e.target.closest('input.task');if(box){e.preventDefault();post({type:'task',offset:+box.dataset.offset});return}
       const a=e.target.closest('a[data-href]');if(a){e.preventDefault();const h=a.dataset.href,t=topBlock(),fromLine=t?+t.dataset.line:null;
         if(h.startsWith('#')&&!h.startsWith('#L')){const el=document.getElementById(decodeURIComponent(h.slice(1)).toLowerCase().replace(/ /g,'-'));if(el){const line=+el.dataset.line;if(Number.isFinite(line))post({type:'anchor',line,fromLine});el.scrollIntoView({behavior:reduceMotion.matches?'auto':'smooth'});return}}
-        post({type:'link',href:h,fromLine})}});
+        post({type:'link',href:h,fromLine});return}
+      if(e.detail!==1||e.metaKey||e.shiftKey||e.altKey||e.ctrlKey||!doc.contains(e.target)||
+         e.target.closest('a,button,input,summary')||!window.getSelection()?.isCollapsed)return;
+      const line=lineOf(e.target,'line');if(Number.isInteger(line))post({type:'locate',line});
+    });
     function lineOf(node,attr){let el=node&&(node.nodeType===1?node:node.parentElement);el=el&&el.closest('[data-line]');return el?+el.dataset[attr]:null}
     function selectionInfo(){const s=window.getSelection();if(!s||s.isCollapsed||!s.rangeCount)return null;
       const r=s.getRangeAt(0);if(!doc.contains(r.commonAncestorContainer))return null;

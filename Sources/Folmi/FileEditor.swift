@@ -16,6 +16,8 @@ struct FileEditorPane: View {
     @Environment(\.folmiTheme) private var theme
     @State private var syntaxStatus = "词法高亮"
     @State private var comparedConflict: EditorSaveConflict?
+    @State private var comparison: EditorComparison?
+    @State private var historyDocument: EditorDocument?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -38,7 +40,7 @@ struct FileEditorPane: View {
                         .help("阅读：排版后的文档。编辑：Markdown 源码。⇧⌥M 切换")
                         if workspace.singleFilePath == nil {
                             PaneIconButton(symbol: "rectangle.split.2x1",
-                                           help: markdownSideBySideBlockedReason ?? "并排：左边编辑源码，右边看排版效果，滚动跟随") {
+                                           help: markdownSideBySideBlockedReason ?? "并排编辑和阅读，双向跟随滚动，点击一侧定位到另一侧") {
                                 onMarkdownSideBySide?()
                             }
                             .disabled(onMarkdownSideBySide == nil || markdownSideBySideBlockedReason != nil)
@@ -81,6 +83,13 @@ struct FileEditorPane: View {
                             .disabled(!workspace.canNavigateForward)
                         reopenTab
                         Divider()
+                        if let shown, shown.preview == nil {
+                            Button("整个文件与剪贴板对比…") { compareClipboard(shown.text, false) }
+                            Button("本地保存历史…") { historyDocument = shown }
+                            if workspace.canUndoDraftChange(shown) {
+                                Button("撤回合并或恢复，取回原草稿") { workspace.undoDraftChange(shown) }
+                            }
+                        }
                         Button("全部保存（⇧⌘S）") { perform { try workspace.saveAll(); onSave() } }
                             .disabled(!workspace.hasUnsavedChanges)
                         Divider()
@@ -134,7 +143,8 @@ struct FileEditorPane: View {
                                     NativeCodeEditor(workspace: workspace, documentID: document.id, text: Binding(
                                         get: { workspace.documents.first { $0.id == document.id }?.text ?? "" },
                                         set: { workspace.updateText(id: document.id, text: $0) }
-                                    ), syntaxStatus: $syntaxStatus, column: column, tracksDocumentRevision: true)
+                                    ), syntaxStatus: $syntaxStatus, column: column, tracksDocumentRevision: true,
+                                                     compareClipboard: compareClipboard)
                                     .opacity(reading || document.preview != nil ? 0 : 1)
                                     .allowsHitTesting(!reading && document.preview == nil)
                                     .accessibilityHidden(reading || document.preview != nil)
@@ -193,7 +203,16 @@ struct FileEditorPane: View {
             }
             Button("知道了", role: .cancel) { workspace.errorMessage = nil }
         } message: { Text(workspace.errorMessage ?? "") }
-        .sheet(item: $comparedConflict) { EditorSaveConflictSheet(conflict: $0) }
+        .sheet(item: $comparedConflict) { EditorSaveConflictSheet(conflict: $0, workspace: workspace) }
+        .sheet(item: $comparison) { EditorComparisonSheet(comparison: $0) }
+        .sheet(item: $historyDocument) { EditorHistorySheet(workspace: workspace, document: $0) }
+    }
+
+    private func compareClipboard(_ source: String, _ selection: Bool) {
+        guard let path = shownID else { return }
+        do { comparison = try EditorComparison.clipboard(path: path, source: source, selection: selection,
+                                                         clipboard: NSPasteboard.general.string(forType: .string)) }
+        catch { workspace.showNotice(error.localizedDescription) }
     }
 
     @ViewBuilder private var reopenTab: some View {

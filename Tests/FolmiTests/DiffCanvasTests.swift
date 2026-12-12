@@ -130,6 +130,12 @@ final class DiffCanvasTests: XCTestCase {
         canvas.toggle(at: NSPoint(x: canvas.columnOrigin(1) + 10, y: rowY(1))) // empty new cell
         canvas.toggle(at: NSPoint(x: 200, y: rowY(4)))                         // text, not checkbox
         XCTAssertEqual(toggled, [1, 2])
+        var edited: [Int] = []
+        canvas.onInlineEdit = { edited.append($0) }
+        canvas.editInline(at: NSPoint(x: 200, y: rowY(1)))
+        canvas.editInline(at: NSPoint(x: canvas.columnOrigin(1) + 10, y: rowY(2)))
+        canvas.editInline(at: NSPoint(x: canvas.columnOrigin(1) + 180, y: rowY(2)))
+        XCTAssertEqual(edited, [3], "only a working-side text cell starts an inline edit")
         XCTAssertNotNil(canvas.menu(at: NSPoint(x: 200, y: rowY(0))))
     }
 

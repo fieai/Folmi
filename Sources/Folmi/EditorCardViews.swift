@@ -225,7 +225,7 @@ struct DiffPane: View {
                                onEditPoint: { point, diff in Task { await model.editDiffPoint(point, in: diff) } },
                                editReveal: model.diffEditReveal,
                                onDiscardHunk: { model.askDiscardHunk($0, in: $1, selected: $2) },
-                               discardBlocker: { model.discardBlocker([$0.file]) })
+                               discardBlocker: { model.discardBlocker([$0.file]) }, inlineModel: model)
     }
     /// One Markdown file, shown rendered unless the user switched this view to source.
     private var renderedMarkdown: FileDiff? {

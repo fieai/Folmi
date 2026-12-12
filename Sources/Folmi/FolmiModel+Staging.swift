@@ -163,14 +163,18 @@ extension FolmiModel {
 
     /// Several files in one step (and one undo): the selected rows, or a whole group.
     func stageFiles(_ files: [FileChange]) {
+        stageFiles(files, succeeded: nil, after: nil)
+    }
+
+    func stageFiles(_ files: [FileChange], succeeded: (() -> Void)?, after: (() -> Void)?) {
         guard let repository, let state = snapshot else { return }
         let files = files.filter(\.hasWorking)
-        if files.count == 1 { stageFile(files[0]); return }
+        if files.count == 1 { stageFile(files[0], succeeded: succeeded, after: after); return }
         guard !files.isEmpty else { return }
         let paths = files.flatMap { [$0.path] + ($0.originalPath.map { [$0] } ?? []) }
         let added = KeyBox()
         mutateUndoable("暂存 \(files.count) 个文件", capture: { try await repository.captureIndex(paths) },
-                       succeeded: { [weak self] in self?.markStaged(added.keys) }) { [weak self] in
+                       succeeded: { [weak self] in self?.markStaged(added.keys); succeeded?() }, after: after) { [weak self] in
             let before = await self?.stagedLineKeys(paths: paths, before: state) ?? []
             try await repository.stage(files, expectedFingerprint: state.fingerprint)
             added.keys = (await self?.stagedLineKeys(paths: paths) ?? []).subtracting(before)

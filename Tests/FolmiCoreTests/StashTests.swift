@@ -30,6 +30,101 @@ private final class StashFixture {
 }
 
 final class StashTests: XCTestCase {
+    func testSelectedStagedDeletionAndNewFileRoundTripThroughNormalStash() async throws {
+        let f = try StashFixture()
+        try f.git(["rm", "sample.txt"])
+        try f.write("added", "before\n")
+        try f.git(["add", "added"])
+        try f.write("added", "after\n")
+        try f.write("untouched", "work\n")
+        _ = try await f.repo.stashSelected(["sample.txt", "added"], message: "delete and add",
+                                            expectedFingerprint: f.fingerprint())
+        XCTAssertTrue(f.exists("sample.txt"))
+        XCTAssertFalse(f.exists("added"))
+        XCTAssertEqual(try f.read("untouched"), "work\n")
+        let entries = try await f.repo.stashes()
+        let id = try XCTUnwrap(entries.first?.id)
+        _ = try await f.repo.popStash(id, expectedFingerprint: f.fingerprint())
+        XCTAssertFalse(f.exists("sample.txt"))
+        XCTAssertEqual(try f.git(["show", ":added"]), "before\n")
+        XCTAssertEqual(try f.read("added"), "after\n")
+    }
+
+    func testSelectedStashWillNotOverwriteAFileCreatedAfterPreflight() async throws {
+        let f = try StashFixture()
+        try f.write("new.txt", "saved\n")
+        _ = try await f.repo.stashSelected(["new.txt"], message: "new", expectedFingerprint: f.fingerprint())
+        let entries = try await f.repo.stashes()
+        let id = try XCTUnwrap(entries.first?.id)
+        let fingerprint = try await f.fingerprint()
+        let reason = await f.repo.selectedStashBlocker(id, paths: ["new.txt"], expectedFingerprint: fingerprint)
+        XCTAssertNil(reason)
+        try f.write("new.txt", "external\n")
+        do {
+            _ = try await f.repo.restoreSelectedStash(id, paths: ["new.txt"], expectedFingerprint: fingerprint)
+            XCTFail("must recheck the snapshot")
+        } catch FolmiError.staleSnapshot {}
+        XCTAssertEqual(try f.read("new.txt"), "external\n")
+        let remaining = try await f.repo.stashes()
+        XCTAssertEqual(remaining.map(\.id), [id])
+    }
+
+    func testSelectedStashIsolatesTheIndexAndUndoRestoresBothVersions() async throws {
+        let f = try StashFixture()
+        try f.write("sample.txt", "index\n")
+        try f.write("keep", "unrelated index\n")
+        try f.git(["add", "keep", "sample.txt"])
+        try f.write("sample.txt", "work\n")
+        try f.write("keep", "unrelated later work\n")
+        try f.write("draft[1].txt", "new\n")
+        try f.write("draft1.txt", "similar name\n")
+        let undo = try await f.repo.stashSelected(["sample.txt", "draft[1].txt"], message: "selected",
+                                                   expectedFingerprint: f.fingerprint())
+        XCTAssertEqual(try f.read("keep"), "unrelated later work\n")
+        XCTAssertEqual(try f.git(["show", ":keep"]), "unrelated index\n")
+        XCTAssertEqual(try f.read("sample.txt"), "one\ntwo\nthree\n")
+        XCTAssertFalse(f.exists("draft[1].txt"))
+        XCTAssertTrue(f.exists("draft1.txt"))
+        let entries = try await f.repo.stashes()
+        let entry = try XCTUnwrap(entries.first)
+        let names = try await f.repo.stashFiles(entry.id)
+        XCTAssertEqual(names, ["draft[1].txt", "sample.txt"])
+        XCTAssertEqual(try f.git(["show", entry.id + "^2:sample.txt"]), "index\n")
+        XCTAssertEqual(try f.git(["show", entry.id + ":sample.txt"]), "work\n")
+        let redo = try await f.repo.undo(undo)
+        XCTAssertEqual(try f.read("sample.txt"), "work\n")
+        XCTAssertEqual(try f.git(["show", ":sample.txt"]), "index\n")
+        XCTAssertTrue(f.exists("draft[1].txt"))
+        XCTAssertEqual(try f.git(["stash", "list"]), "")
+        _ = try await f.repo.undo(redo)
+        XCTAssertFalse(f.exists("draft[1].txt"))
+        XCTAssertEqual(try f.git(["show", ":keep"]), "unrelated index\n")
+    }
+
+    func testTakeJustOneFileKeepsEntryAndSkipsAnUnrelatedConflict() async throws {
+        let f = try StashFixture()
+        try f.write("sample.txt", "from stash\n")
+        try f.git(["add", "sample.txt"])
+        try f.write("another", "from stash too\n")
+        let entry = try await f.repo.stashAll(message: "pair", expectedFingerprint: f.fingerprint())
+        try f.write("sample.txt", "my edit\n")
+        let fingerprint = try await f.fingerprint()
+        let blocker = await f.repo.selectedStashBlocker(entry.id, paths: ["sample.txt"], expectedFingerprint: fingerprint)
+        XCTAssertNotNil(blocker)
+        let undo = try await f.repo.restoreSelectedStash(entry.id, paths: ["another"], expectedFingerprint: fingerprint)
+        XCTAssertEqual(try f.read("another"), "from stash too\n")
+        XCTAssertEqual(try f.read("sample.txt"), "my edit\n")
+        XCTAssertTrue(try f.git(["diff", "--cached"]).isEmpty)
+        let entries = try await f.repo.stashes()
+        XCTAssertEqual(entries.map(\.id), [entry.id])
+        _ = try await f.repo.undo(undo)
+        XCTAssertFalse(f.exists("another"))
+        try f.git(["restore", "sample.txt"])
+        _ = try await f.repo.restoreSelectedStash(entry.id, paths: ["sample.txt"], expectedFingerprint: f.fingerprint())
+        XCTAssertEqual(try f.read("sample.txt"), "from stash\n")
+        XCTAssertTrue(try f.git(["diff", "--cached"]).isEmpty)
+    }
+
     func testWorkingOnlyStashKeepsIndexEvenForTwoVersionsOfSameFile() async throws {
         let f = try StashFixture()
         try f.write("staged.txt", "staged new file\n"); try f.git(["add", "staged.txt"])

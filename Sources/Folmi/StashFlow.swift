@@ -17,6 +17,24 @@ extension FolmiModel {
         stashChanges(message: "", workingOnly: false)
     }
 
+    func stashSelected(_ paths: Set<String>, message: String, fingerprint: String) {
+        guard let repository, !paths.isEmpty, stashBlocker(workingOnly: false) == nil else { return }
+        let note = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = note.isEmpty ? "\(paths.count) 个文件：" + paths.sorted().prefix(3).joined(separator: "、") : note
+        mutateUndoable("暂放所选文件", after: { [weak self] in self?.reloadStashesIfShown() }) {
+            let undo = try await repository.stashSelected(paths, message: title, expectedFingerprint: fingerprint)
+            return (undo, "已暂放「\(title)」，其余文件不动。⌥⌘Z 可撤销。")
+        }
+    }
+
+    func takeSelected(_ entry: StashEntry, paths: Set<String>, fingerprint: String) {
+        guard let repository, !paths.isEmpty, editorWorkspace?.hasUnsavedChanges != true else { return }
+        mutateUndoable("拿回所选文件", after: { [weak self] in self?.reloadStashesIfShown() }) {
+            let undo = try await repository.restoreSelectedStash(entry.id, paths: paths, expectedFingerprint: fingerprint)
+            return (undo, "已拿回 \(paths.count) 个文件到工作区。「\(entry.message)」仍在暂放列表。⌥⌘Z 可撤销。")
+        }
+    }
+
     func stashBlocker(workingOnly: Bool) -> String? {
         if editorWorkspace?.hasUnsavedChanges == true { return "先保存编辑器里的改动。" }
         guard let snapshot, snapshot.head != nil else { return "先完成第一次提交。" }
@@ -173,7 +191,7 @@ extension FolmiModel {
             let entry = try await repository.stashAll(message: message, expectedFingerprint: state.fingerprint)
             await MainActor.run { self?.pushUndo("暂放改动（\(message)）", .stash(.pop(object: entry.id))) }
             let clean = try await repository.load()
-            let touched = paths.isEmpty ? try await repository.commitDetail(id).files.map(\.path) : paths
+            let touched = paths.isEmpty ? try await repository.commitDetail(id).files.flatMap(\.paths) : paths
             let step = UndoStep.group([try await repository.captureIndex(touched), try await repository.captureWorktree(touched)])
             let staged: [String]
             do { staged = try await repository.applyCommit(id, kind: kind, expectedFingerprint: clean.fingerprint, intoWorkTree: true) }
@@ -200,6 +218,7 @@ struct StashSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var confirmingCleanup = false
     @State private var note = ""
+    @State private var choosingFiles = false
 
     var body: some View {
         let _ = PerfLog.body("StashSheet")
@@ -218,6 +237,9 @@ struct StashSheet: View {
                     TextField("备注（可不填）", text: $note)
                         .textFieldStyle(.roundedBorder)
                         .accessibilityIdentifier("stash-message")
+                    Button("选择文件…") { choosingFiles = true }
+                        .disabled(model.busy || model.stashBlocker(workingOnly: false) != nil)
+                        .help(model.stashBlocker(workingOnly: false) ?? "只暂放勾选的文件")
                     stashButton("只暂放工作区", workingOnly: true)
                     stashButton("暂放全部改动", workingOnly: false)
                 }
@@ -260,6 +282,11 @@ struct StashSheet: View {
         }
         .padding(22)
         .frame(width: 730)
+        .sheet(isPresented: $choosingFiles) {
+            if let snapshot = model.snapshot {
+                SelectStashFiles(model: model, snapshot: snapshot, message: note, selected: []).folmiSheetStyle()
+            }
+        }
         .onChange(of: model.snapshot.map { "\($0.fingerprint) \($0.stashCount ?? 0)" }) { _, _ in
             Task { await model.loadStashes() }
         }
@@ -278,6 +305,42 @@ struct StashSheet: View {
     }
 }
 
+struct SelectStashFiles: View {
+    let model: FolmiModel
+    let snapshot: RepositorySnapshot
+    @State var message: String
+    @State var selected: Set<String>
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let blocker = model.stashBlocker(workingOnly: false)
+        VStack(alignment: .leading, spacing: 12) {
+            Text("暂放所选文件").themedFont(.headline, points: 14)
+            Text("勾选文件的工作区和暂存区改动一起暂放。其他文件不动，可用 ⌥⌘Z 撤销。").foregroundStyle(.secondary)
+            TextField("备注（可不填）", text: $message)
+            List(snapshot.files) { file in
+                HStack {
+                    Toggle(file.path, isOn: Binding(get: { selected.contains(file.path) }, set: { on in
+                        if on { selected.insert(file.path) } else { selected.remove(file.path) }
+                    })).toggleStyle(.checkbox).disabled(file.isSubmodule)
+                    Spacer()
+                    Text(file.isSubmodule ? "暂不支持子模块" : file.hasStaged ? (file.hasWorking ? "部分暂存" : "已暂存") :
+                         (file.isUntracked ? "新文件" : "工作区")).foregroundStyle(.secondary)
+                }
+            }
+            if let blocker { Text(blocker) }
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("暂放 \(selected.count) 个文件") {
+                    model.stashSelected(selected, message: message, fingerprint: snapshot.fingerprint)
+                    dismiss()
+                }.disabled(selected.isEmpty || model.busy || blocker != nil)
+            }
+        }.padding(18).frame(width: 570, height: 440)
+    }
+}
+
 private struct StashRow: View {
     let model: FolmiModel
     let entry: StashEntry
@@ -290,7 +353,7 @@ private struct StashRow: View {
         VStack(alignment: .leading, spacing: 8) {
             header
             if expanded, let plan, let repository = model.repository {
-                StashFilePreview(repository: repository, files: plan.files, layout: model.diffLayout)
+                StashFilePreview(model: model, entry: entry, repository: repository, files: plan.files, layout: model.diffLayout)
             }
         }
         .padding(10)
@@ -321,7 +384,7 @@ private struct StashRow: View {
             .accessibilityValue(expanded ? "已展开" : "已折叠")
             Spacer(minLength: 8)
             QuietButton(title: "删除") { confirmingDelete = true }.disabled(model.busy)
-            BusyButton(conflicts.isEmpty ? "拿回" : "仍然拿回", busy: model.busy) { model.popStash(entry) }
+            BusyButton(conflicts.isEmpty ? (expanded ? "整批拿回" : "拿回") : "仍然拿回", busy: model.busy) { model.popStash(entry) }
                 .buttonStyle(.folmiProminent).controlSize(.small)
                 .disabled(model.busy || blocker != nil || plan == nil)
                 .help(blocker ?? "拿回这批改动，再从暂放列表移除。")
@@ -346,31 +409,66 @@ private struct StashRow: View {
 }
 
 private struct StashFilePreview: View {
+    let model: FolmiModel
+    let entry: StashEntry
     let repository: GitRepository
     let files: [StashedFile]
     let layout: DiffLayout
     @State private var selection: String?
     @State private var diff: FileDiff?
     @State private var error: String?
+    @State private var checked: Set<String> = []
+    @State private var checkedKey: [String] = []
+    @State private var blocker: String?
+    @State private var confirming = false
 
     private var file: StashedFile? { files.first { $0.id == selection } ?? files.first }
 
     var body: some View {
+        let fingerprint = model.snapshot?.fingerprint ?? ""
+        let key = [fingerprint] + checked.sorted()
+        let reason = model.editorWorkspace?.hasUnsavedChanges == true ? "先保存编辑器里的改动。" : blocker
         VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(checked.isEmpty ? "勾选文件单独拿回，保留原记录。" : key != checkedKey ? "正在检查能否拿回…" : reason ?? "只写入工作区，保留原记录。")
+                    .themedFont(.caption, points: 11).foregroundStyle(.secondary).lineLimit(2)
+                Spacer()
+                Button("拿回所选 \(checked.count) 个文件…") { confirming = true }
+                    .disabled(checked.isEmpty || model.busy || key != checkedKey || reason != nil)
+            }.padding(.bottom, 6)
+            .task(id: key) {
+                guard !checked.isEmpty else { checkedKey = []; blocker = nil; return }
+                let result = await repository.selectedStashBlocker(entry.id, paths: checked, expectedFingerprint: fingerprint)
+                if !Task.isCancelled { blocker = result; checkedKey = key }
+            }
+            .alert("拿回所选 \(checked.count) 个文件？", isPresented: $confirming) {
+                Button("取消", role: .cancel) {}
+                Button("拿回") {
+                    guard key == checkedKey, reason == nil else { return }
+                    model.takeSelected(entry, paths: checked, fingerprint: fingerprint)
+                    checked = []
+                }
+            } message: { Text("只改工作区，暂存区不动。「\(entry.message)」仍会保留。⌥⌘Z 可撤销。") }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(files) { item in
-                        Button { selection = item.id } label: {
-                            HStack(spacing: 6) {
-                                Text(item.change.status).foregroundStyle(HistoryView.statusColor(item.change.status)).frame(width: 14)
-                                Text(item.id).lineLimit(1).truncationMode(.middle)
-                                Spacer(minLength: 0)
-                            }
-                            .themedFont(.system(size: 11, design: .monospaced), points: 11)
-                            .padding(.horizontal, 6).frame(height: 24)
-                            .background(ThemeColor(token: .accent, opacity: item.id == file?.id ? 0.16 : 0))
-                            .contentShape(Rectangle())
-                        }.buttonStyle(.plain)
+                        HStack(spacing: 4) {
+                            Toggle("", isOn: Binding(get: { checked.contains(item.id) }, set: { on in
+                                if on { checked.insert(item.id) } else { checked.remove(item.id) }
+                                selection = item.id
+                            })).labelsHidden().toggleStyle(.checkbox).accessibilityLabel("拿回 " + item.id)
+                            Button { selection = item.id } label: {
+                                HStack(spacing: 6) {
+                                    Text(item.change.status).foregroundStyle(HistoryView.statusColor(item.change.status)).frame(width: 14)
+                                    Text(item.id).lineLimit(1).truncationMode(.middle)
+                                    Spacer(minLength: 0)
+                                }
+                                .themedFont(.system(size: 11, design: .monospaced), points: 11)
+                                .padding(.horizontal, 6).frame(height: 24)
+                                .background(ThemeColor(token: .accent, opacity: item.id == file?.id ? 0.16 : 0))
+                                .contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                        }
                     }
                 }
             }.frame(height: CGFloat(min(files.count, 5)) * 24)

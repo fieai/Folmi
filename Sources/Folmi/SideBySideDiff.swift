@@ -227,6 +227,7 @@ struct SideBySideDiff: View {
     var editReveal: DiffEditReturn?
     var onDiscardHunk: ((DiffHunk, FileDiff, Set<Int>?) -> Void)?
     var discardBlocker: ((FileDiff) -> String?)?
+    var inlineModel: FolmiModel?
     @Environment(\.folmiTheme) private var theme
 
     var body: some View {
@@ -273,7 +274,8 @@ struct SideBySideDiff: View {
                                 DispatchQueue.main.async { proxy.scrollTo(anchor, anchor: .center) }
                             },
                             onDiscardHunk: onDiscardHunk,
-                            discardBlocker: discardBlocker?(diff)
+                            discardBlocker: discardBlocker?(diff),
+                            inlineModel: inlineModel
                         )
                         .id(diff.allChangesKey)
                     }
@@ -396,6 +398,8 @@ struct SideBySideFile: View {
     var onEditRowAppeared: ((String) -> Void)?
     var onDiscardHunk: ((DiffHunk, FileDiff, Set<Int>?) -> Void)?
     var discardBlocker: String?
+    var inlineModel: FolmiModel?
+    @State private var editing: InlineDiffEdit?
     @Environment(\.folmiTheme) private var theme
     @State private var localCommenting: String?
     @State private var hoveredHunk: String?
@@ -424,14 +428,21 @@ struct SideBySideFile: View {
                         .themedFont(.caption2, points: 10).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 4)
+                if diff.file.isUntracked, !diff.rawPatch.isEmpty, canEditInline {
+                    inlineButton(nil)
+                }
                 Button("编辑") { onEditFile(diff.file.path) }.disabled(busy).fixedSize()
                 Button(diff.area == .working ? "暂存文件" : "取消暂存") {
                     if diff.area == .working { onStageFile(diff.file) }
                     else { onUnstageFile(diff.file) }
-                }.disabled(busy).fixedSize()
+                }.disabled(busy || editing != nil).fixedSize()
             }
             .controlSize(.small).padding(10)
             .background(Color.theme(theme, \.header))
+            }
+
+            if StructuredDifference.supports(diff.file.path), diff.versions != nil {
+                StructuredComparisonButton(diff: diff, titles: sideTitles)
             }
 
             if let notice = diff.notice {
@@ -480,14 +491,19 @@ struct SideBySideFile: View {
                     let seen = seenHunkIDs.contains(section.hunk.id)
                     VStack(alignment: .leading, spacing: 0) {
                         contextGap(section.leadingGap, id: section.id)
-                        hunkToolbar(section.hunk, partialAllowed: display.partialAllowed)
-                            .id(anchorPrefix + section.hunk.id)
+                        if editing?.hunkID != section.id {
+                            hunkToolbar(section.hunk, partialAllowed: display.partialAllowed)
+                                .id(anchorPrefix + section.hunk.id)
+                        }
                         if let revealedComment, revealedComment.hunkID == section.id,
                            let comment = comments.first(where: { $0.id == revealedComment.id }) {
                             ReviewCommentRow(comment: comment) { onDeleteComment(comment.id) }
                                 .padding(.horizontal, 10).padding(.vertical, 6)
                         }
-                        if foldWhitespace, section.hunk.isWhitespaceOnly, !openedWhitespace.contains(section.hunk.id),
+                        if let editing, let inlineModel, editing.hunkID == section.id {
+                            inlineRows(editing, model: inlineModel, rows: section.rows)
+                                .id(anchorPrefix + section.id)
+                        } else if foldWhitespace, section.hunk.isWhitespaceOnly, !openedWhitespace.contains(section.hunk.id),
                            searchHit?.hunkID != section.id, revealedComment?.hunkID != section.id {
                             Button { openedWhitespace.insert(section.hunk.id) } label: {
                                 let count = section.hunk.lines.filter { $0.kind == .addition || $0.kind == .deletion }.count
@@ -515,7 +531,11 @@ struct SideBySideFile: View {
                 }
             } else if diff.file.isUntracked, !diff.rawPatch.isEmpty,
                       diff.notice?.contains("二进制") != true {
-                diffRows(display.untrackedRows, hunk: nil, canSelect: false)
+                if let editing, let inlineModel {
+                    inlineRows(editing, model: inlineModel, rows: display.untrackedRows)
+                } else {
+                    diffRows(display.untrackedRows, hunk: nil, canSelect: false)
+                }
             } else if let preview, let versions = diff.versions {
                 ChangePreview(path: diff.file.path, kind: preview, versions: versions, revision: diff.fingerprint,
                               oldTitle: oldTitle, newTitle: newTitle, unified: unified, height: previewHeight)
@@ -528,7 +548,7 @@ struct SideBySideFile: View {
             }
             Divider().padding(.bottom, 14)
         }
-        .onChange(of: diff.fingerprint) { leavingHunks = [] }
+        .onChange(of: diff.fingerprint) { leavingHunks = []; editing = nil }
         .task(id: leavingHunks) {
             // The apply changed nothing within a couple of seconds (refused or failed): bring the hunk back.
             guard !leavingHunks.isEmpty else { return }
@@ -543,6 +563,32 @@ struct SideBySideFile: View {
         }
     }
 
+    private var canEditInline: Bool {
+        inlineModel?.editorWorkspace != nil && !readOnly && diff.area == .working && diff.canEditPoint &&
+        diff.snapshotFingerprint != nil && !diff.file.isSubmodule && editing == nil &&
+        !SideBySideDisplayBudget.cachedPlan(for: diff).isLimited
+    }
+
+    private func startInline(_ hunk: DiffHunk?, line: Int? = nil) {
+        guard canEditInline, !busy, let model = inlineModel, let workspace = model.editorWorkspace else { return }
+        do {
+            let session = try InlineDiffEdit(workspace: workspace, diff: diff, hunk: hunk, line: line)
+            if model.diffEditReveal?.path == diff.file.path { model.diffEditReveal = nil }
+            editing = session
+        } catch { model.report(error, title: "无法原地编辑") }
+    }
+
+    private func inlineButton(_ hunk: DiffHunk?) -> some View {
+        Button { startInline(hunk) } label: { Image(systemName: "square.and.pencil") }
+            .disabled(busy).help("原地编辑工作区，也可以双击右侧代码")
+            .accessibilityLabel("原地编辑工作区").accessibilityIdentifier("inline-diff-start")
+    }
+
+    private func inlineRows(_ edit: InlineDiffEdit, model: FolmiModel, rows: [AlignedDiffRow]) -> some View {
+        let height = DiffCanvasMetrics.height(rows: DiffRowsCanvas.displayCount(rows, unified: unified))
+        return InlineDiffRows(edit: edit, model: model, height: height, done: { editing = nil }, workspace: edit.workspace)
+    }
+
     private func diffRows(_ rows: [AlignedDiffRow], hunk: DiffHunk?, canSelect: Bool) -> some View {
         let hunkID = hunk?.id
         let hit = searchHit.flatMap { $0.hunkID == hunkID ? $0 : nil }
@@ -552,7 +598,8 @@ struct SideBySideFile: View {
         return DiffRowsView(rows: rows, rowsKey: diff.fingerprint + "\0" + (hunkID ?? "untracked") + "\0\(rows.count)",
                             selected: hunkID == nil ? [] : selected, canSelect: canSelect, showsCheckboxes: !readOnly,
                             unified: unified, searchHit: hit, previewLines: preview, onToggle: { onToggleLine($0, diff) },
-                            onEditPoint: rowEditor(hunk: hunk))
+                            onEditPoint: rowEditor(hunk: hunk),
+                            onInlineEdit: canEditInline && !busy ? { startInline(hunk, line: $0) } : nil)
             .frame(height: DiffCanvasMetrics.height(rows: DiffRowsCanvas.displayCount(rows, unified: unified)))
             .overlay(alignment: .top) {
                 if let hit, let row = hit.rowIndex(in: rows, unified: unified) {
@@ -649,6 +696,7 @@ struct SideBySideFile: View {
             let actionsShown = !quietHunkActions || currentHunkID == hunk.id || hoveredHunk == hunk.id || commentingHunk == hunk.id
             if actionsShown && !compact { agentActions(hunk) }
             if !readOnly && actionsShown {
+            if canEditInline { inlineButton(hunk) }
             if diff.canEditPoint, let onEditPoint {
                 Button(compact ? "编辑" : "编辑这一处") {
                     if let point = DiffEditPoint.inHunk(hunk, selected: selected) { onEditPoint(point, diff) }

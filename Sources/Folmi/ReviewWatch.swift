@@ -5,7 +5,7 @@ import FolmiCore
 /// on, the commit is merged against the new tip locally (`git merge-tree`, nothing written, no request to Gerrit) to
 /// see whether the review can still go in. A conflict shows a notice that leads to rebase and push again.
 struct ReviewWatch: Codable, Equatable, Identifiable {
-    var id: String { changeID ?? commit }
+    var id: String { [remote, branch, changeID ?? commit].joined(separator: "\0") }
     var commit: String
     var changeID: String?
     var subject: String
@@ -38,18 +38,18 @@ extension FolmiModel {
     }
 
     /// After a Gerrit push went through: watch this commit (a new patch set replaces the watch of its change).
-    func watchReview(commit: String, remote: String, branch: String, root: URL) async {
-        let message = (try? await CommandRunner.git(["log", "-1", "--format=%s%x00%B", commit], at: root, environment: commandEnvironment)) ?? ""
-        let parts = message.components(separatedBy: "\0")
-        let changeID = parts.dropFirst().first.flatMap { body in
-            body.components(separatedBy: .newlines).last { $0.hasPrefix("Change-Id: I") }
-                .map { String($0.dropFirst("Change-Id: ".count)).trimmingCharacters(in: .whitespaces) }
-        }
-        let watch = ReviewWatch(commit: commit, changeID: changeID, subject: parts.first ?? commit, remote: remote, branch: branch,
-                                pushed: Date(), checkedBase: nil, conflicts: nil)
+    func watchReview(commit: String, remote: String, branch: String, root: URL, base: String? = nil) async {
+        let repo = GitRepository(url: root, environment: commandEnvironment)
+        // Without a known target there is no safe lower bound for walking the submitted stack.
+        guard let sent = try? await repo.recentTransferCommits(tip: commit, other: base, limit: base == nil ? 1 : ReviewWatch.limit) else { return }
+        let pushed = Date()
         updateWatches(root) { watches in
-            watches.removeAll { $0.id == watch.id || $0.commit == commit }
-            watches.insert(watch, at: 0)
+            for item in sent.reversed() {
+                let watch = ReviewWatch(commit: item.id, changeID: item.changeID, subject: item.subject, remote: remote, branch: branch,
+                                        pushed: pushed, checkedBase: nil, conflicts: nil)
+                watches.removeAll { $0.id == watch.id }
+                watches.insert(watch, at: 0)
+            }
             if watches.count > ReviewWatch.limit { watches.removeLast(watches.count - ReviewWatch.limit) }
         }
         await refreshInReview()?.value
@@ -72,7 +72,7 @@ extension FolmiModel {
             case let .checked(base, conflicts): watch.checkedBase = base; watch.conflicts = conflicts; updated.append(watch)
             }
         }
-        guard repositoryURL == root else { return }
+        guard repositoryURL == root, reviewWatches == watches else { return }
         updateWatches(root) { $0 = updated }
         refreshInReview()
     }
@@ -144,11 +144,11 @@ extension FolmiModel {
             return (result.status, String(decoding: result.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
         }
         guard let head = git(["rev-parse", "--verify", "HEAD"]), head.status == 0 else { return 0 }
-        let commits = watches.map(\.commit).filter { commit in
+        let commits = Set(watches.map(\.commit)).filter { commit in
             git(["merge-base", "--is-ancestor", commit, head.text])?.status == 0
         }
         guard !commits.isEmpty,
-              let count = git(["rev-list", "--count"] + commits + ["--not", "--remotes"]), count.status == 0 else { return 0 }
+              let count = git(["rev-list", "--count"] + Array(commits) + ["--not", "--remotes"]), count.status == 0 else { return 0 }
         return Int(count.text) ?? 0
     }
 

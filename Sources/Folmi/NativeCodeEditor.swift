@@ -43,6 +43,7 @@ struct NativeCodeEditor: NSViewRepresentable {
     /// The editor column this editor sits in, so a reader hand-off never reaches its neighbour.
     var column: UUID?
     var tracksDocumentRevision = false
+    var compareClipboard: ((String, Bool) -> Void)?
     @Environment(\.colorScheme) private var colorScheme
     private var effectiveDark: Bool { colorScheme == .dark }
     private var textRevision: UUID? {
@@ -270,6 +271,7 @@ struct NativeCodeEditor: NSViewRepresentable {
         editor.typingAttributes = [.font: font, .foregroundColor: palette.foreground, .paragraphStyle: paragraph]
         editor.tabSize = presentation.tabSize
         editor.sendSelection = { [weak workspace] range in workspace?.sendSelectionToTerminal?(range) }
+        editor.compareClipboard = compareClipboard
         // configure runs on every document switch, so the path captured here is the open one.
         let path = documentID
         editor.assistSelection = { [weak workspace] mode, text in workspace?.assistSelection?(mode, text, path) }
@@ -418,6 +420,14 @@ struct NativeCodeEditor: NSViewRepresentable {
                 parent.workspace.editorScrollToLineByColumn[column] = { [weak self] id, line in
                     self?.followReader(documentID: id, line: line)
                 }
+                parent.workspace.locateEditorLineByColumn[column] = { [weak self] id, line in
+                    self?.followReader(documentID: id, line: line, moveCaret: true)
+                }
+                (editor as? EditorTextView)?.sourceClicked = { [weak self] offset in
+                    guard let self, self.active == true, let editor = self.editor, let id = self.documentID else { return }
+                    self.readerFollowTask?.cancel()
+                    self.parent.workspace.followEditorScroll(from: column, documentID: id, line: self.lineIndex(for: editor).line(at: offset))
+                }
             }
             guard self.active != active || (active && switched && parent.workspace.editorScrollRequests[column]?.id == documentID) else { return }
             let first = self.active == nil
@@ -462,12 +472,15 @@ struct NativeCodeEditor: NSViewRepresentable {
             }
         }
 
-        private func followReader(documentID: String, line: Int) {
+        private func followReader(documentID: String, line: Int, moveCaret: Bool = false) {
             guard !isDismantled, active == true, self.documentID == documentID, !restoringPosition,
                   let editor, let scroll = editor.enclosingScrollView else { return }
             // A pending source update must not send the position we are about to apply back to the reader.
             readerFollowTask?.cancel()
             followingReader = true
+            if moveCaret, !editor.hasMarkedText() {
+                editor.setSelectedRange(NSRange(location: lineIndex(for: editor).offset(forLine: line), length: 0))
+            }
             scrollSource(toLine: line, editor: editor, in: scroll, x: scroll.contentView.bounds.minX)
             followingReader = false
         }

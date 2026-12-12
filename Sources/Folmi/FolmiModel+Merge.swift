@@ -89,6 +89,7 @@ extension FolmiModel {
         historyComparison = nil
         historyPath = path
         historySearch = nil
+        historyCodeSearch = false
         compareBaseID = nil
         historyLocalArea = nil
         historyRequestedLimit = Self.historyLimit

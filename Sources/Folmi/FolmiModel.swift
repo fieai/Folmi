@@ -216,6 +216,7 @@ final class FolmiModel {
     var branchOverview: BranchOverview = .empty { didSet { branchOverviewRevision &+= 1 } }
     private(set) var branchOverviewRevision: UInt64 = 0
     var historySearch: String?
+    var historyCodeSearch = false
     var selectedCommitID: String?
     var commitDetail: CommitDetail?
     var selectedCommitFile: String?
@@ -262,7 +263,8 @@ final class FolmiModel {
     var preferencesStatus = ""
     var showQuickOpen = false
     var showProjectSearch = false
-    var projectSearchQuery = "" { didSet { scheduleSearch() } }
+    // A field can commit its text again on focus loss. Keep the preview's search ID unless the literal query changed.
+    var projectSearchQuery = "" { didSet { if !projectSearchQuery.utf8.elementsEqual(oldValue.utf8) { scheduleSearch() } } }
     var searchCaseSensitive = false { didSet { scheduleSearch() } }
     var projectSearchResult: ProjectSearchResult?
     var projectSearching = false
@@ -425,6 +427,8 @@ final class FolmiModel {
     @ObservationIgnored var saveDeadline: ContinuousClock.Instant?
     @ObservationIgnored var restoring = true
     @ObservationIgnored var editors: [String: EditorWorkspace] = [:]
+    @ObservationIgnored var reviewCaptures: [String: ReviewCapture] = [:]
+    @ObservationIgnored var commitGroupings: [String: CommitGrouping] = [:]
     @ObservationIgnored var terminals: [String: [TerminalSession]] = [:]
     @ObservationIgnored var selectedTerminals: [String: UUID] = [:]
     /// Each project's terminal columns (向左拆分 / 向右拆分), holding its session ids.
@@ -640,7 +644,7 @@ final class FolmiModel {
         }
     }
     func open(_ url: URL, environment: [String: String] = [:], demo: Bool = false,
-              snapshotRead: SnapshotCache.Read? = nil, afterOpen: (() -> Void)? = nil) {
+              snapshotRead: SnapshotCache.Read? = nil, boardDestination: BoardDestination? = nil, afterOpen: (() -> Void)? = nil) {
         guard !busy, !gitStartupState.blocksGit else { return }
         guard projectPathIsAvailable(url) else { return }
         PerfLog.mark("launch.openCalled")
@@ -679,6 +683,7 @@ final class FolmiModel {
             openPendingTaskLine()
             // The saved status is replaced right away; a project that can no longer be read says so.
             if installed {
+                if let boardDestination { revealBoardDestination(boardDestination) }
                 if cached != nil { refreshInBackground(reportingErrors: true) }
                 else { Task(priority: .utility) { await loadWorktrees() } }
             }
@@ -814,7 +819,8 @@ final class FolmiModel {
         historyFilterFields = []; historyRevision &+= 1; historyLayout = CommitGraph.Layout()
         commitDetails = [:]; historyAbilities = [:]; selectedCommitAbilities = nil
         historyRequestedLimit = Self.historyLimit; historyHasMore = false; historyPath = nil
-        historyScope = HistoryBranchMode.scope(saved: settings.historyMode, refs: settings.historyRefs); historySearch = nil; historyComparison = nil
+        historyScope = HistoryBranchMode.scope(saved: settings.historyMode, refs: settings.historyRefs)
+        historySearch = nil; historyCodeSearch = false; historyComparison = nil
         branchOverview = .empty
         refPrompt = nil; branchSwitchPrompt = nil; discardPrompt = nil
         stashRequest = UUID(); stashEntries = []; stashPlans = [:]

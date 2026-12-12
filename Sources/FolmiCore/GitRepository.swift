@@ -185,8 +185,36 @@ public actor GitRepository {
         }
         hash.update(data: Data(identities.utf8))
         hash.update(data: Data(infoAttributes.utf8))
+        if let renames = try? workingRenames(files, git: git, index: paths.index), !renames.isEmpty {
+            let old = Set(renames.compactMap(\.originalPath))
+            let revisions = Dictionary(uniqueKeysWithValues: files.filter { old.contains($0.path) }.map { ($0.path, $0.revision ?? "") })
+            let pairs = Dictionary(uniqueKeysWithValues: renames.compactMap { file in file.originalPath.map { (file.path, $0) } })
+            files = files.compactMap { file in
+                if old.contains(file.path) { return nil }
+                guard file.isUntracked, let source = pairs[file.path] else { return file }
+                hash.update(data: Data((source + "\0" + file.path + "\0").utf8))
+                var moved = FileChange(path: file.path, originalPath: source, indexCode: ".", worktreeCode: "R")
+                moved.revision = (revisions[source] ?? "") + "\0" + (file.revision ?? "")
+                return moved
+            }
+        }
         return (State(branch: branch, head: head, files: files, fingerprint: hash.finalize().map { String(format: "%02x", $0) }.joined(),
                       upstream: upstream, ahead: ahead, behind: behind), statusDuration, indexDigest)
+    }
+
+    /// Status normally reports unstaged moves as a deletion and an untracked file. Keep intent-to-add
+    /// entries inside a private index, and fall back to the original rows for large imports.
+    private static func workingRenames(_ files: [FileChange], git: GitProcess, index: URL) throws -> [CommitFileChange] {
+        let removed = files.filter { $0.indexCode == "." && $0.worktreeCode == "D" && !$0.isSubmodule }.map(\.path)
+        guard !removed.isEmpty else { return [] }
+        let added = files.filter { $0.isUntracked && !$0.path.hasSuffix("/") }.map(\.path)
+        guard !added.isEmpty, added.count + removed.count <= 1000 else { return [] }
+        return try includingNewFiles(added, git: git, index: index) { isolated in
+            let args = ["diff", "--find-renames", "--diff-filter=R", "--name-status", "-z", "--"] + removed + added
+            let result = try parseChangedFiles(isolated.run(args).text)
+            guard Set(result.map(\.path)).count == result.count, Set(result.compactMap(\.originalPath)).count == result.count else { return [] }
+            return result.filter { added.contains($0.path) && removed.contains($0.originalPath ?? "") }
+        }
     }
 
     private static func digestIndex(_ index: URL, reusing cached: IndexDigest?) throws -> (Data, IndexDigest?) {
@@ -400,9 +428,12 @@ public actor GitRepository {
             }
             notice = notice ?? "新文件请先按整个文件暂存。"
         } else {
-            var args = diffArguments(area)
-            args += ["--", actual.path]
-            let bytes = try Self.timeRead(.git, report: report) { try git.run(args).stdout }
+            let rename = (area == .staged ? actual.indexCode : actual.worktreeCode) == "R"
+            let paths = rename ? [actual.originalPath, actual.path].compactMap { $0 } : [actual.path]
+            let args = diffArguments(area) + ["--find-renames", "--"] + paths
+            let bytes = try Self.timeRead(.git, report: report) {
+                try includingNewFiles(rename && area == .working ? [actual.path] : [], git: git) { try $0.run(args).stdout }
+            }
             guard let value = UTF8Text.decode(bytes) else { throw FolmiError.unsupported("差异包含非 UTF-8 文本，请使用整个文件暂存。") }
             raw = value
         }
@@ -446,7 +477,7 @@ public actor GitRepository {
     public func diffs(for files: [FileChange], area: ChangeArea, snapshotFingerprint: String,
                       report: ReadStageReporter? = nil) async throws -> [String: FileDiff] {
         try await read { git in
-            let tracked = files.filter { !$0.isUntracked && !$0.isConflict && !$0.isSubmodule }
+            let tracked = files.filter { !$0.isUntracked && !$0.isConflict && !$0.isSubmodule && $0.originalPath == nil }
             var result: [String: FileDiff] = [:]
             if tracked.count > 1,
                let output = try? Self.timeRead(.git, report: report, {
@@ -499,7 +530,7 @@ public actor GitRepository {
 
     /// Working area: the index against the file on disk. Staged: HEAD against the index.
     static func versions(of file: FileChange, area: ChangeArea) -> FileVersions {
-        let oldPath = file.originalPath ?? file.path
+        let oldPath = (area == .working && file.worktreeCode != "R") ? file.path : file.originalPath ?? file.path
         if area == .working {
             return FileVersions(old: file.isUntracked ? nil : .object(":" + oldPath),
                                 new: file.worktreeCode == "D" ? nil : .worktree(file.path))
@@ -538,7 +569,7 @@ public actor GitRepository {
         Self.workingFileURL(path, root: try runner().directory)
     }
 
-    private static func workingFileURL(_ path: String, root directory: URL) -> URL? {
+    static func workingFileURL(_ path: String, root directory: URL) -> URL? {
         let root = directory.resolvingSymlinksInPath().standardizedFileURL.path + "/"
         let url = directory.appendingPathComponent(path)
         guard !path.isEmpty, !path.hasPrefix("/"), !path.split(separator: "/").contains(".."),
@@ -589,10 +620,9 @@ public actor GitRepository {
         var paths: [String] = []
         for file in files {
             guard let actual = current.files.first(where: { $0.path == file.path }) else { throw FolmiError.staleSnapshot }
-            if let original = actual.originalPath {
-                let tracked = try git.run(["ls-files", "--error-unmatch", "--", original], allowFailure: true).status == 0
-                if tracked || FileManager.default.fileExists(atPath: git.directory.appendingPathComponent(original).path) { paths.append(original) }
-            }
+            // A staged move can have a new, unreviewed file at the old name. Only a work-tree move
+            // needs to stage the deletion of its source.
+            if actual.worktreeCode == "R", let original = actual.originalPath { paths.append(original) }
             paths.append(actual.path)
         }
         guard !paths.isEmpty else { return }
@@ -800,14 +830,21 @@ public actor GitRepository {
     /// children before parents. A path follows that file's renames on the current branch. A branch comparison
     /// shows only commits exclusive to the selected side, independent of the graph's normal scope.
     public func history(limit: Int = 500, path: String? = nil, scope: HistoryScope = .allBranches, search: String? = nil,
-                        skip: Int = 0, overview: BranchOverview? = nil, comparison: BranchOverview.Comparison? = nil,
+                        codeSearch: Bool = false, skip: Int = 0, overview: BranchOverview? = nil, comparison: BranchOverview.Comparison? = nil,
                         hasHead knownHead: Bool? = nil,
                         report: ReadStageReporter? = nil) async throws -> [CommitNode] {
         try await read { git in
             let hasHead = try knownHead ?? (self.refObject("HEAD", git: git) != nil)
             let format = "--format=%H%x00%P%x00%h%x00%an%x00%ae%x00%at%x00%D%x00%s"
             var args = ["log", "-z", "--decorate=short", "-n", String(max(1, limit)), "--skip=" + String(max(0, skip)), format]
-            if let search, !search.isEmpty { args += ["--fixed-strings", "--regexp-ignore-case", "--grep=" + search] }
+            if let search, !search.isEmpty {
+                if codeSearch {
+                    // -G matches additions and removals, even when the number of occurrences stays the same.
+                    args += [Self.codeSearchArgument(search)]
+                } else {
+                    args += ["--fixed-strings", "--regexp-ignore-case", "--grep=" + search]
+                }
+            }
             if let path {
                 guard hasHead else { return [] }
                 let output = try Self.timeRead(.git, report: report) { try git.run(args + ["--follow", "HEAD", "--", path]) }
@@ -839,7 +876,22 @@ public actor GitRepository {
         }
     }
 
-    /// The commit's message and the files it changed against its first parent (renames shown as delete plus add).
+    private static func codeSearchArgument(_ search: String) -> String {
+        let special = "\\.^$*+?()[]{}|".unicodeScalars
+        return "-G" + search.unicodeScalars.map { special.contains($0) ? "\\" + String($0) : String($0) }.joined()
+    }
+
+    public func matchingCodeFiles(in id: String, search: String) async throws -> Set<String> {
+        try await read { git in
+            let target = try self.verifiedCommit(id, git: git)
+            let base = try self.parentOrEmptyTree(target, git: git)
+            let result = try git.run(["diff", "--no-ext-diff", "--find-renames", "--name-only", "-z",
+                                      Self.codeSearchArgument(search), base, target, "--"])
+            return Set(result.text.split(separator: "\0").map(String.init))
+        }
+    }
+
+    /// The commit's message and the files it changed against its first parent.
     public func commitDetail(_ id: String) async throws -> CommitDetail {
         try await read { git in
             guard !id.isEmpty, id.allSatisfy(\.isHexDigit) else { throw FolmiError.unsupported("无效的提交编号。") }
@@ -850,14 +902,16 @@ public actor GitRepository {
             let base = try parts[1].split(separator: " ").first.map(String.init) ?? Self.emptyTree(git)
             var detail = CommitDetail(id: object, message: parts[4].trimmingCharacters(in: .newlines), committer: parts[2],
                                       committerDate: Date(timeIntervalSince1970: TimeInterval(parts[3]) ?? 0),
-                                      files: try Self.commitFiles(base: base, target: object, git: git))
+                                      files: try Self.commitFiles(base: base, target: object, git: git, detectRenames: true))
             detail.comparisonBase = base
             return detail
         }
     }
 
-    static func commitFiles(base: String, target: String, git: GitProcess) throws -> [CommitFileChange] {
-        try parseChangedFiles(git.run(["diff-tree", "-r", "-z", "--no-renames", "--name-status", base, target]).text)
+    // Mutation callers need one entry per path, even when Git finds a rename.
+    static func commitFiles(base: String, target: String, git: GitProcess, detectRenames: Bool = false) throws -> [CommitFileChange] {
+        let detection = detectRenames ? "--find-renames" : "--no-renames"
+        return try parseChangedFiles(git.run(["diff-tree", "-r", "-z", detection, "--name-status", base, target]).text)
     }
 
     static func parseChangedFiles(_ output: String) -> [CommitFileChange] {
@@ -866,6 +920,11 @@ public actor GitRepository {
         var index = 0
         while index + 1 < records.count {
             let status = records[index]
+            if status.hasPrefix("R"), index + 2 < records.count {
+                files.append(CommitFileChange(path: records[index + 2], status: "R", originalPath: records[index + 1]))
+                index += 3
+                continue
+            }
             if !status.isEmpty { files.append(CommitFileChange(path: records[index + 1], status: String(status.prefix(1)))) }
             index += 2
         }
@@ -890,15 +949,15 @@ public actor GitRepository {
     }
 
     static func readOnlyDiff(base: String, target: String, file: CommitFileChange, git: GitProcess, comparesCommits: Bool = false) throws -> FileDiff {
-        let bytes = try git.run(diffArguments(.working) + [base, target, "--", file.path]).stdout
+        let bytes = try git.run(diffArguments(.working) + ["--find-renames", base, target, "--"] + file.paths).stdout
         let key = base + "\0" + target + "\0" + file.path
-        let versions = FileVersions(old: file.status == "A" && !comparesCommits ? nil : .object(base + ":" + file.path),
+        let versions = FileVersions(old: file.status == "A" && !comparesCommits ? nil : .object(base + ":" + (file.originalPath ?? file.path)),
                                     new: file.status == "D" && !comparesCommits ? nil : .object(target + ":" + file.path))
         return readOnlyDiff(bytes: bytes, file: file, area: .staged, key: key, versions: versions)
     }
 
     static func readOnlyDiff(bytes: Data, file: CommitFileChange, area: ChangeArea, key: String, versions: FileVersions) -> FileDiff {
-        let change = FileChange(path: file.path, indexCode: area == .staged ? file.status : ".",
+        let change = FileChange(path: file.path, originalPath: file.originalPath, indexCode: area == .staged ? file.status : ".",
                                 worktreeCode: area == .working ? file.status : ".")
         guard let raw = UTF8Text.decode(bytes) else {
             return FileDiff(file: change, area: area, rawPatch: "", hunks: [], fingerprint: key,
@@ -906,7 +965,7 @@ public actor GitRepository {
         }
         let hunks = Patch.hunks(raw)
         let notice: String? = raw.contains("Binary files ") || raw.contains("GIT binary patch") ? "二进制文件，无法显示文本差异。"
-            : (hunks.isEmpty ? "没有文本差异（可能只是文件模式变化）。" : nil)
+            : (hunks.isEmpty ? (file.originalPath == nil ? "没有文本差异（可能只是文件模式变化）。" : "文件已改名，内容没有变化。") : nil)
         return FileDiff(file: change, area: area, rawPatch: raw, hunks: hunks, fingerprint: key,
                         isPartialSupported: false, notice: notice, versions: versions)
     }

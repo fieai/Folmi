@@ -93,6 +93,16 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(outgoing.base, initial)
         XCTAssertEqual(outgoing.commits.map(\.subject), ["Local"])
         XCTAssertEqual(outgoing.files.map(\.path), ["both.txt", "only-here.txt", "sample.txt"])
+        let comparison = try await f.repo.compareBranches(left: plan.head, right: plan.target)
+        XCTAssertEqual(comparison.left.commits.map(\.subject), ["Local"])
+        XCTAssertEqual(comparison.right.commits.map(\.subject), ["Overlap", "Remote"])
+        XCTAssertEqual(comparison.files.map(\.path), ["both.txt", "only-here.txt", "sample.txt"])
+        XCTAssertEqual(comparison.files[1].status, "D")
+        XCTAssertEqual(comparison.conflicts, ["both.txt"])
+        XCTAssertEqual(try f.head(), plan.head)
+        let equal = try await f.repo.compareBranches(left: plan.head, right: plan.head)
+        XCTAssertTrue(equal.files.isEmpty)
+        XCTAssertEqual(equal.conflicts, [])
     }
 
     func testOutgoingPreviewIsSpecificToTargetAndShowsChangeIDsForEveryCommit() async throws {

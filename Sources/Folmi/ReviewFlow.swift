@@ -81,6 +81,10 @@ extension FolmiModel {
             errorMessage = blocker
             return
         }
+        if case let .linkedCheckout(info, false) = entry.step, let blocker = checkoutInUse(info) {
+            errorMessage = blocker
+            return
+        }
         mutate(undo ? "撤销：\(entry.title)" : "重做：\(entry.title)") { [weak self] in
             if let expected = entry.expected, try await repository.recapture(expected) != expected {
                 throw FolmiFailure(message: "「\(entry.title)」之后这些文件又被改过（终端、编辑器或其他工具），撤销会覆盖那些改动，所以没有执行：\n"
@@ -94,6 +98,9 @@ extension FolmiModel {
                 let next = UndoEntry(title: entry.title, step: inverse, expected: expected, seenKeys: entry.seenKeys)
                 if undo { self.redoStacks[key, default: []].append(next) } else { self.undoStacks[key, default: []].append(next) }
                 self.syncUndoLabels()
+                if case .linkedCheckout = entry.step {
+                    Task { await self.loadWorktrees(force: true) }
+                }
                 if !entry.seenKeys.isEmpty {
                     var ledger = self.reviewLedger
                     if undo { ledger.remove(Array(entry.seenKeys)) } else { entry.seenKeys.forEach { ledger.insert($0) } }

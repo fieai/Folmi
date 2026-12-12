@@ -325,10 +325,15 @@ final class ChangeListTests: XCTestCase {
         let rendered = RenderedChanges(fixture: fixture, snapshot: fixture.snapshot, selectedPath: path, content: .editor)
         defer { rendered.close() }
         let rows = largeWorkingRows(fixture.snapshot, expanded: ["Archive", "Archive/Nested", "Archive/Nested/Deep"])
-        _ = try await rendered.waitForRows(workingOffset(fixture.snapshot) + rows.count)
+        let table = try await rendered.waitForRows(workingOffset(fixture.snapshot) + rows.count)
         try await Task.sleep(for: .milliseconds(250))
         XCTAssertEqual(rendered.model.selectedFileID, path)
         XCTAssertEqual(rendered.model.content, .editor, "Revealing a restored selection must not navigate away from the editor")
+        let index = workingOffset(fixture.snapshot) + (try XCTUnwrap(rows.firstIndex { $0.fileID == path }))
+        XCTAssertTrue(table.selectedRowIndexes.contains(index))
+        try await rendered.clickRow(index, in: table)
+        XCTAssertEqual(rendered.model.content, .diff)
+        XCTAssertEqual(rendered.model.selectedFileIDs, [path])
     }
 
     @MainActor

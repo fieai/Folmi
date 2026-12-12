@@ -177,7 +177,7 @@ struct HistoryDiffSequence: View {
             HStack(spacing: 8) {
                 Image(systemName: closed ? "chevron.right" : "chevron.down").font(.caption)
                 Text(file.status).foregroundStyle(HistoryView.statusColor(file.status))
-                Text(file.path).lineLimit(1).truncationMode(.middle)
+                Text(file.displayPath).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 0)
             }
             .themedFont(.system(size: 12, weight: .medium, design: .monospaced), points: 12)

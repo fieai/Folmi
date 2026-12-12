@@ -69,8 +69,8 @@ struct TransferSummary: View {
         let files = preview.files
         guard !files.isEmpty else { return "累计没有文件差异" }
         let names = files.prefix(2).map { file in
-            let action = ["A": "新增", "D": "删除", "M": "修改", "T": "类型变化"][file.status] ?? file.status
-            return "\(action) \(file.path)"
+            let action = ["A": "新增", "D": "删除", "M": "修改", "T": "类型变化", "R": "改名"][file.status] ?? file.status
+            return "\(action) \(file.displayPath)"
         }
         return "\(files.count) 个文件 · " + names.joined(separator: "、") + (files.count > 2 ? " 等" : "")
     }
@@ -101,21 +101,8 @@ struct TransferDetailSheet: View {
     let title: String
     let gerrit: Bool
     let layout: DiffLayout
-    @State var selection: String
-    @State private var extra: [TransferPreview.Commit] = []
-    @State private var loadingMore = false
-    @State private var loadProblem: String?
-    @State private var detail: CommitDetail?
-    @State private var problem: String?
-    @State private var selectedPath: String?
+    let selection: String
     @Environment(\.dismiss) private var dismiss
-
-    private var files: [CommitFileChange] {
-        selection.isEmpty ? preview.files : (detail?.id == selection ? detail?.files ?? [] : [])
-    }
-    private var scope: HistoryDiffScope {
-        selection.isEmpty ? .init(commit: preview.tip, base: preview.base) : .init(commit: selection, base: nil)
-    }
 
     var body: some View {
         let screen = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1280, height: 800)
@@ -126,16 +113,44 @@ struct TransferDetailSheet: View {
                 Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
             }.padding(12)
             Divider()
-            HSplitView {
-                VSplitView {
-                    commitList.frame(minHeight: 130, idealHeight: 250)
-                    fileList.frame(minHeight: 130)
-                }
-                .frame(minWidth: 240, idealWidth: 310, maxWidth: 350)
-                diff.frame(minWidth: 300)
-            }
+            TransferBrowser(repository: repository, preview: preview, gerrit: gerrit, layout: layout, selection: selection)
         }
         .frame(width: min(1190, screen.width - 80), height: min(740, screen.height - 100))
+    }
+}
+
+struct TransferBrowser: View {
+    let repository: GitRepository
+    let preview: TransferPreview
+    let gerrit: Bool
+    let layout: DiffLayout
+    @State var selection: String
+    var tipFiles: [CommitFileChange]?
+    var conflicts: [String] = []
+    @State private var extra: [TransferPreview.Commit] = []
+    @State private var loadingMore = false
+    @State private var loadProblem: String?
+    @State private var detail: CommitDetail?
+    @State private var problem: String?
+    @State private var selectedPath: String?
+    private var files: [CommitFileChange] {
+        tipFiles ?? (selection.isEmpty ? preview.files : (detail?.id == selection ? detail?.files ?? [] : []))
+    }
+    private var scope: HistoryDiffScope {
+        selection.isEmpty ? .init(commit: preview.tip, base: tipFiles == nil ? preview.base : preview.other) : .init(commit: selection, base: nil)
+    }
+
+    var body: some View {
+        HSplitView {
+            VSplitView {
+                if tipFiles == nil {
+                    commitList.frame(minHeight: 130, idealHeight: 250)
+                }
+                fileList.frame(minHeight: 130)
+            }
+            .frame(minWidth: 240, idealWidth: 310, maxWidth: 350)
+            diff.frame(minWidth: 300)
+        }
         .task(id: selection) {
             detail = nil; problem = nil; selectedPath = nil
             let id = selection
@@ -196,9 +211,9 @@ struct TransferDetailSheet: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack {
                     Text(file.status).foregroundStyle(HistoryView.statusColor(file.status))
-                    Text(file.path).lineLimit(1).truncationMode(.middle).help(file.path)
+                    Text(file.displayPath).lineLimit(1).truncationMode(.middle).help(file.displayPath)
                 }
-                if let warning = warning(file.path) {
+                if let warning = file.paths.compactMap({ warning($0) }).first {
                     Text(warning).themedFont(.caption, points: 10).foregroundStyle(ThemeColor(token: .modified))
                 }
             }
@@ -208,7 +223,7 @@ struct TransferDetailSheet: View {
     }
 
     private func warning(_ path: String) -> String? {
-        if preview.mergeConflicts.contains(path) { return "预计合并冲突" }
+        if preview.mergeConflicts.contains(path) || conflicts.contains(path) { return "预计合并冲突" }
         if preview.workingOverlaps.contains(path) { return "本地有未提交改动" }
         if preview.committedOverlaps.contains(path) { return "双方都改过" }
         return nil
@@ -221,7 +236,8 @@ struct TransferDetailSheet: View {
         else {
             GeometryReader { geo in
                 HistoryDiffSequence(repository: repository, scope: scope, files: files, selectedPath: selectedPath,
-                                    sideTitles: (selection.isEmpty ? "共同起点" : "父提交", String(scope.commit.prefix(7))),
+                                    sideTitles: (tipFiles != nil ? String((preview.other ?? "").prefix(7)) : (selection.isEmpty ? "共同起点" : "父提交"),
+                                                 String(scope.commit.prefix(7))),
                                     unified: layout.usesUnified(width: geo.size.width),
                                     columnWidth: max(180, (geo.size.width - 1) / 2), initiallyFocused: false)
                     .id(scope)

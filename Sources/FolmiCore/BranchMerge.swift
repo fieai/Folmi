@@ -51,7 +51,10 @@ extension GitRepository {
 
     static func mergeConflicts(_ head: String, _ commit: String, git: GitProcess) throws -> [String] {
         let merged = try git.run(["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", head, commit], allowFailure: true)
-        guard merged.status == 1 else { return [] }
+        if merged.status == 0 { return [] }
+        guard merged.status == 1 else {
+            throw FolmiError.git(exitCode: merged.status, message: String(decoding: merged.stderr, as: UTF8.self))
+        }
         return Array(Set(merged.text.components(separatedBy: "\0").dropFirst().filter { !$0.isEmpty })).sorted()
     }
 
@@ -63,7 +66,7 @@ extension GitRepository {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard current.head == plan.head, current.branch == plan.branch, source == plan.sourceCommit else { throw FolmiError.staleSnapshot }
         if let reason = plan.blocked { throw FolmiError.unsupported(reason) }
-        let result = try editorless().run(["merge", "--no-edit", "--quiet", "refs/heads/\(plan.source)"], allowFailure: true)
+        let result = try editorless().run(["merge", "--no-edit", "--quiet", "--no-overwrite-ignore", "refs/heads/\(plan.source)"], allowFailure: true)
         if result.status != 0 {
             if try operationInProgress(git) == .merge { return .conflict(.merge, files: try conflictedFiles(git)) }
             let message = String(decoding: result.stderr, as: UTF8.self)

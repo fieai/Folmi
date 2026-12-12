@@ -133,9 +133,59 @@ extension GitRepository {
 
     /// Removes a linked worktree's folder and its admin files; its branch stays. Refuses anything `canRemove` refuses,
     /// and git itself refuses a folder with changes (no `--force`).
-    public func removeWorktree(_ status: WorktreeStatus) async throws {
+    @discardableResult public func removeWorktree(_ status: WorktreeStatus, mergedInto head: String? = nil, expectedFingerprint: String? = nil) throws -> UndoStep {
         guard status.canRemove else { throw FolmiError.unsupported("这个工作树还有没提交的改动或只在这里的提交，不能清理。") }
-        _ = try runner().run(["worktree", "remove", "--", status.info.path])
+        let git = try runner()
+        if let head {
+            guard let expectedFingerprint, try require(expectedFingerprint).head == head, let source = status.info.head,
+                  try git.run(["merge-base", "--is-ancestor", source, head], allowFailure: true).status == 0 else {
+                throw FolmiError.staleSnapshot
+            }
+        }
+        try checkCheckout(status.info, git: git)
+        _ = try git.run(["worktree", "remove", "--", status.info.path])
+        return .linkedCheckout(status.info, restore: true)
+    }
+
+    /// Git will also delete ignored files when removing a clean checkout. Check those separately.
+    private func checkCheckout(_ info: WorktreeInfo, git: GitProcess) throws {
+        let list = try git.run(["worktree", "list", "--porcelain"]).text
+        guard WorktreeInfo.parse(list).contains(info), !info.isMain, info.head != nil,
+              URL(fileURLWithPath: info.path).resolvingSymlinksInPath().path != git.directory.resolvingSymlinksInPath().path else {
+            throw FolmiError.staleSnapshot
+        }
+        if list.components(separatedBy: "\n\n").contains(where: {
+            $0.hasPrefix("worktree \(info.path)\n") && $0.contains("\nlocked")
+        }) { throw FolmiError.unsupported("这个工作树已锁定，不能清理。") }
+        let checkout = GitProcess(directory: URL(fileURLWithPath: info.path), environment: environment)
+        let contents = try checkout.run(["status", "--porcelain=v2", "-z", "--ignored=matching", "--untracked-files=all", "--ignore-submodules=none"])
+        guard contents.stdout.isEmpty else {
+            throw FolmiError.unsupported("「\(info.title)」还有未提交、新增或被忽略的文件。请先在原文件夹检查和备份。")
+        }
+        if info.branch == nil, !Self.worktreeStatus(info, git: checkout).canRemove {
+            throw FolmiError.unsupported("这个工作树还有独有提交，先给它建一个分支。")
+        }
+    }
+
+    public func checkoutCleanupBlocker(_ info: WorktreeInfo) -> String? {
+        do { try checkCheckout(info, git: runner()); return nil }
+        catch { return error.localizedDescription }
+    }
+
+    func undoCheckout(_ info: WorktreeInfo, restore: Bool) throws -> UndoStep {
+        if !restore { return try removeWorktree(WorktreeStatus(info: info, changes: 0, ownCommits: 0, modified: nil)) }
+        guard !info.isMain, let head = info.head, !FileManager.default.fileExists(atPath: info.path) else {
+            throw FolmiError.unsupported("原路径已被占用，无法恢复工作树。")
+        }
+        let git = try runner()
+        if let branch = info.branch {
+            let current = try git.run(["rev-parse", "--verify", "refs/heads/\(branch)^{commit}"]).text
+            guard current.trimmingCharacters(in: .newlines) == head else { throw FolmiError.staleSnapshot }
+            _ = try git.run(["worktree", "add", "--", info.path, branch])
+        } else {
+            _ = try git.run(["worktree", "add", "--detach", "--", info.path, head])
+        }
+        return .linkedCheckout(info, restore: false)
     }
 
     /// The newer of the worktree's index and HEAD modification times.

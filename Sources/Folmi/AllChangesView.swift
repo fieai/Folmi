@@ -347,7 +347,7 @@ struct AllChangesView: View {
                         ? model.diffEditReveal : nil,
                     onEditRowAppeared: { anchor in
                         DispatchQueue.main.async { proxy.scrollTo(anchor, anchor: .center) }
-                    })
+                    }, inlineModel: model)
             }
         } header: {
             browsingHeader(diff, key: key)
@@ -662,6 +662,7 @@ struct AllChangesView: View {
                 Text("已暂存 \(staged) · 未暂存 \(working)").themedFont(.caption.weight(.medium), points: 10)
                 if model.allChangesLoading { WaitingIndicator().controlSize(.mini); Text("读取中…").themedFont(.caption, points: 10).foregroundStyle(.secondary) }
                 Spacer()
+                ReviewCheckpointButton(model: model)
                 Menu {
                     Text("空格：下一处 · ⌥⌘Z：撤销 Git 操作")
                     Text("j / k：上下一处")

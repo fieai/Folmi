@@ -233,6 +233,121 @@ final class PaneColumnsTests: XCTestCase {
     }
 
     @MainActor
+    func testInlineEditorInDiffWindowSavesAndKeepsScrollPosition() async throws {
+        let (model, _) = try await openDemo()
+        defer {
+            try? model.editorWorkspace?.close(id: "Notes.txt", discard: true)
+            if !model.busy { _ = model.prepareToQuit() }
+        }
+        let workspace = try XCTUnwrap(model.editorWorkspace)
+        let url = workspace.root.appendingPathComponent("Notes.txt")
+        let body = (0..<140).map { "line \($0)\n" }.joined()
+        try body.write(to: url, atomically: true, encoding: .utf8)
+        try await model.reload()
+        model.diffLayout = .sideBySide
+        model.selectFiles(["Notes.txt"], in: .working)
+        try await eventually { model.fileDiffs.first?.file.path == "Notes.txt" && !model.diffLoading }
+        let host = NSHostingView(rootView: DiffPane(model: model))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1080, height: 620),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        func find<T: NSView>(_ type: T.Type, in view: NSView, matching: (T) -> Bool = { _ in true }) -> T? {
+            if let item = view as? T, matching(item) { return item }
+            for child in view.subviews {
+                if let item = find(type, in: child, matching: matching) { return item }
+            }
+            return nil
+        }
+        try await eventually { find(DiffRowsCanvas.self, in: host)?.onInlineEdit != nil }
+        let canvas = try XCTUnwrap(find(DiffRowsCanvas.self, in: host))
+        let scroll = try XCTUnwrap(canvas.enclosingScrollView)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 500))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        canvas.editInline(at: NSPoint(x: canvas.columnOrigin(1) + 120, y: 30 * DiffCanvasMetrics.rowHeight + 6))
+        func editor() -> NSTextView? {
+            find(NSTextView.self, in: host) { $0.accessibilityIdentifier() == "inline-diff-editor" }
+        }
+        try await eventually { editor() != nil && editor() === window.firstResponder }
+        let field = try XCTUnwrap(editor())
+        XCTAssertEqual(field.string, body)
+        let range = (body as NSString).range(of: "line 30")
+        XCTAssertEqual(field.selectedRange().location, range.location)
+        field.insertText("fixed 30", replacementRange: range)
+        try await eventually { workspace.hasUnsavedChanges }
+        let before = scroll.contentView.bounds.minY
+        XCTAssertGreaterThan(before, 0)
+        let save = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                                                  timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                                  characters: "s", charactersIgnoringModifiers: "s", isARepeat: false, keyCode: 1))
+        guard window.performKeyEquivalent(with: save) else { return XCTFail("⌘S did not reach the inline editor") }
+        try await eventually { !model.busy && editor() == nil && model.fileDiffs.first?.rawPatch.contains("fixed 30") == true }
+        let refreshed = try XCTUnwrap(find(DiffRowsCanvas.self, in: host)?.enclosingScrollView)
+        XCTAssertEqual(refreshed.contentView.bounds.minY, before, accuracy: 2)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), body.replacingOccurrences(of: "line 30", with: "fixed 30"))
+        XCTAssertFalse(workspace.hasUnsavedChanges)
+    }
+
+    @MainActor
+    func testInlineSaveRefreshesTheDiffAndLeavesTheIndexUntouched() async throws {
+        let (model, _) = try await openDemo()
+        defer {
+            try? model.editorWorkspace?.close(id: "README.md", discard: true)
+            if !model.busy { _ = model.prepareToQuit() }
+        }
+        let workspace = try XCTUnwrap(model.editorWorkspace)
+        let repository = try XCTUnwrap(model.repository)
+        let file = try XCTUnwrap(model.snapshot?.files.first { $0.path == "README.md" })
+        model.selectFiles([file.id], in: .working)
+        try await eventually { model.fileDiffs.first?.file.path == file.path && model.fileDiffs.first?.area == .working }
+        let diff = try XCTUnwrap(model.fileDiffs.first)
+        let index = try await repository.indexFile(path: file.path)?.data
+        let url = workspace.root.appendingPathComponent(file.path)
+        let original = try String(contentsOf: url, encoding: .utf8)
+        let session = try InlineDiffEdit(workspace: workspace, diff: diff, hunk: XCTUnwrap(diff.hunks.last), line: nil)
+        session.update(session.text + "inline correction\n")
+        XCTAssertTrue(workspace.hasUnsavedChanges)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), original)
+        var saved = false
+        session.save(model: model) { saved = true }
+        try await eventually { !model.busy }
+        XCTAssertTrue(saved, model.errorMessage ?? "")
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), original + "inline correction\n")
+        XCTAssertFalse(workspace.hasUnsavedChanges)
+        let after = try await repository.indexFile(path: file.path)?.data
+        XCTAssertEqual(index, after)
+        XCTAssertTrue(model.fileDiffs.first?.rawPatch.contains("+inline correction") == true)
+        model.undoGitOperation()
+        try await eventually { !model.busy }
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), original)
+    }
+
+    @MainActor
+    func testInlineEditPreservesNewerDraftAndRejectsStagedDiff() async throws {
+        let (model, _) = try await openDemo()
+        defer { _ = model.prepareToQuit() }
+        let workspace = try XCTUnwrap(model.editorWorkspace)
+        let repository = try XCTUnwrap(model.repository)
+        let readme = try XCTUnwrap(model.snapshot?.files.first { $0.path == "README.md" })
+        let staged = try await repository.diff(for: readme, area: .staged)
+        XCTAssertThrowsError(try InlineDiffEdit(workspace: workspace, diff: staged, hunk: staged.hunks.first, line: nil))
+        let note = try XCTUnwrap(model.snapshot?.files.first { $0.path == "Notes.txt" })
+        let working = try await repository.diff(for: note, area: .working)
+        let session = try InlineDiffEdit(workspace: workspace, diff: working, hunk: nil, line: 1)
+        defer { try? workspace.close(id: note.path, discard: true) }
+        session.update("draft")
+        session.cancel()
+        XCTAssertFalse(workspace.hasUnsavedChanges)
+        workspace.updateText(id: note.path, text: "newer edit")
+        session.update("obsolete")
+        session.cancel()
+        XCTAssertEqual(workspace.selectedDocument?.text, "newer edit")
+        XCTAssertThrowsError(try InlineDiffEdit(workspace: workspace, diff: working, hunk: nil, line: nil))
+    }
+
+    @MainActor
     func testEditStagedMarkdownPointFollowsTheDraftAndReturnsToReview() async throws {
         let (model, _) = try await openDemo()
         defer { _ = model.prepareToQuit() }

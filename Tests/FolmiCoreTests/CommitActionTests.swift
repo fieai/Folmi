@@ -41,6 +41,60 @@ final class CommitActionTests: XCTestCase {
     private func head(_ f: ActionFixture) throws -> String { try f.git(["rev-parse", "HEAD"]).trimmingCharacters(in: .whitespacesAndNewlines) }
     private func fingerprint(_ f: ActionFixture) async throws -> String { try await f.repo.load().fingerprint }
 
+    func testBrowseDeletedFileAndSymlinkAtOldCommit() async throws {
+        let f = try ActionFixture()
+        let path = "旧目录/old\tname.txt"
+        try f.initial(path, "past\n")
+        try FileManager.default.createSymbolicLink(atPath: f.directory.appendingPathComponent("link").path,
+                                                   withDestinationPath: "旧目录")
+        try f.git(["add", "link"]); try f.git(["commit", "-m", "link"])
+        let id = try head(f)
+        try f.git(["rm", "-r", "旧目录"]); try f.git(["commit", "-m", "remove"])
+        let root = try await f.repo.historyDirectory(commit: id)
+        XCTAssertEqual(root.map(\.kind), [.directory, .symlink])
+        let entries = try await f.repo.historyDirectory(commit: id, path: root[0].path)
+        XCTAssertEqual(entries.map(\.path), [path])
+        XCTAssertEqual(entries.first?.size, 5)
+        let data = try await f.repo.bytes(of: .object(id + ":" + path))
+        XCTAssertEqual(data, Data("past\n".utf8))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: f.directory.appendingPathComponent(path).path))
+        XCTAssertEqual(try f.git(["status", "--porcelain"]), "")
+    }
+
+    func testRestoreSelectedReplacementAndWholeBlockWithoutStaging() async throws {
+        let f = try ActionFixture()
+        let path = "run.sh", disk = "my1\r\nmy2\r\nkeep\r\nlast"
+        try f.initial(path, "old1\r\nold2\r\nkeep\r\nold last")
+        try f.write(path, "staged\n"); try f.git(["add", path])
+        try f.write(path, disk)
+        let plan = try await f.repo.historyRestorePlan(path: path, commit: head(f), expectedFingerprint: fingerprint(f))
+        XCTAssertEqual(plan.blocks.map { $0.rows.count }, [2, 1])
+        let step = try await f.repo.restoreLines(plan, selecting: [1, 2])
+        XCTAssertEqual(try f.read(path), "my1\r\nold2\r\nkeep\r\nold last")
+        XCTAssertEqual(try f.index(path), "staged\n")
+        _ = try await f.repo.undo(step)
+        XCTAssertEqual(try f.read(path), disk)
+        try f.write(path, "external\n")
+        do {
+            _ = try await f.repo.restoreLines(plan, selecting: [0])
+            XCTFail("old plan wrote over new content")
+        } catch FolmiError.staleSnapshot {}
+        XCTAssertEqual(try f.read(path), "external\n")
+    }
+
+    func testRestoreLinesFromDeletedFileCanBeUndone() async throws {
+        let f = try ActionFixture()
+        try f.initial("gone", "first\nsecond\nthird")
+        let id = try head(f)
+        try f.git(["rm", "gone"]); try f.git(["commit", "-m", "remove"])
+        let plan = try await f.repo.historyRestorePlan(path: "gone", commit: id, expectedFingerprint: fingerprint(f))
+        let undo = try await f.repo.restoreLines(plan, selecting: [0, 2])
+        XCTAssertEqual(try f.read("gone"), "first\nthird")
+        XCTAssertEqual(try f.git(["status", "--porcelain"]), "?? gone\n")
+        _ = try await f.repo.undo(undo)
+        XCTAssertEqual(try f.git(["status", "--porcelain"]), "")
+    }
+
     func testRewordChangesOnlyTheLatestUnpushedMessage() async throws {
         let f = try ActionFixture()
         try f.initial()
@@ -294,6 +348,16 @@ final class RollbackTests: XCTestCase {
 }
 
 final class ConflictTests: XCTestCase {
+    func testManualResultsLeaveOtherMarkersAndPreserveLineEndings() throws {
+        let one = "<<<<<<< HEAD\r\na\r\n=======\r\nb\r\n>>>>>>> incoming\r\n"
+        let file = ConflictFile(one + "between\r\n" + one + "end")
+        XCTAssertEqual(try file.resolving([0: "a + b\nmore"]), "a + b\r\nmore\r\nbetween\r\n" + one + "end")
+        XCTAssertEqual(try file.resolving([0: "", 1: "result"]), "between\r\nresult\r\nend")
+        XCTAssertEqual(file.blocks[0].text(for: .oursThenTheirs), "a\r\nb\r\n")
+        XCTAssertThrowsError(try file.resolving([0: one]))
+        XCTAssertThrowsError(try file.resolving([2: "no such block"]))
+    }
+
     func testParsesBlocksAndSettlesOneAtATime() {
         let text = "top\n<<<<<<< HEAD\nmine\n=======\ntheirs\n>>>>>>> feature\nmiddle\n<<<<<<< HEAD\na\n||||||| base\nb\n=======\nc\n>>>>>>> feature\nend\n"
         let file = ConflictFile(text)
@@ -326,6 +390,19 @@ final class ConflictTests: XCTestCase {
         XCTAssertEqual(ancestor, "one\n")
         XCTAssertEqual(file.blocks[0].alignedSides.first?.old?.line.text, "main")
         XCTAssertEqual(file.blocks[0].alignedSides.first?.new?.line.text, "feature")
+        let state = try await f.repo.load()
+        let undo = try await f.repo.saveConflictResults("a.txt", results: [0: "merged"], expected: file,
+                                                        expectedFingerprint: state.fingerprint)
+        XCTAssertEqual(try f.read("a.txt"), "merged\n")
+        XCTAssertFalse(try f.git(["ls-files", "-u"]).isEmpty)
+        do {
+            _ = try await f.repo.saveConflictResults("a.txt", results: [0: "stale"], expected: file,
+                                                      expectedFingerprint: state.fingerprint)
+            XCTFail("stale result")
+        } catch FolmiError.staleSnapshot {}
+        _ = try await f.repo.undo(undo)
+        let restored = try await f.repo.conflictFile("a.txt")
+        XCTAssertEqual(restored, file)
         do { try await f.repo.markResolved("a.txt"); XCTFail("还有冲突") } catch {}
         try await f.repo.resolveConflict("a.txt", block: 0, choice: .theirsThenOurs, expected: file)
         XCTAssertEqual(try f.read("a.txt"), "feature\nmain\n")
@@ -696,5 +773,208 @@ final class BranchMergeTests: XCTestCase {
         try f.git(["mv", "sample.txt", "renamed.txt"]); try f.git(["commit", "-qm", "Rename"])
         let commits = try await f.repo.history(path: "renamed.txt")
         XCTAssertEqual(commits.map(\.subject), ["Rename", "Initial"])
+    }
+}
+
+final class HistoryPatchTests: XCTestCase {
+    private func head(_ f: ActionFixture) throws -> String {
+        try f.git(["rev-parse", "HEAD"]).trimmingCharacters(in: .newlines)
+    }
+
+    func testUnstagedMoveHasOneRowAndCanBeDiscardedStashedAndStagedWithoutChangingUnrelatedPaths() async throws {
+        let f = try ActionFixture()
+        try f.initial()
+        let before = try f.index()
+        let moved = "文 件\t[1].txt"
+        try FileManager.default.moveItem(at: f.directory.appendingPathComponent("sample.txt"), to: f.directory.appendingPathComponent(moved))
+        try f.write(moved, before + "seven\n")
+        var snapshot = try await f.repo.load()
+        let change = try XCTUnwrap(snapshot.files.first)
+        XCTAssertEqual(snapshot.files.count, 1)
+        XCTAssertEqual(change.originalPath, "sample.txt")
+        XCTAssertEqual(change.worktreeCode, "R")
+        let diff = try await f.repo.diff(for: change, area: .working)
+        XCTAssertTrue(diff.rawPatch.contains("rename from"))
+        XCTAssertTrue(diff.rawPatch.contains("+seven"))
+        let local = try await f.repo.compareDetail(base: head(f), area: .working, snapshot: snapshot)
+        XCTAssertEqual(local.files.map(\.originalPath), ["sample.txt"])
+        XCTAssertEqual(try f.git(["diff", "--cached", "--name-only"]), "")
+        let discarded = try await f.repo.discardFiles([change], expectedFingerprint: snapshot.fingerprint)
+        XCTAssertEqual(try f.read("sample.txt"), before)
+        XCTAssertThrowsError(try f.read(moved))
+        _ = try await f.repo.undo(discarded)
+        XCTAssertEqual(try f.read(moved), before + "seven\n")
+        snapshot = try await f.repo.load()
+        let stash = try await f.repo.stashSelected([moved], message: "move", expectedFingerprint: snapshot.fingerprint)
+        XCTAssertEqual(try f.read("sample.txt"), before)
+        XCTAssertThrowsError(try f.read(moved))
+        _ = try await f.repo.undo(stash)
+        snapshot = try await f.repo.load()
+        try await f.repo.stage(change, expectedFingerprint: snapshot.fingerprint)
+        snapshot = try await f.repo.load()
+        let staged = try XCTUnwrap(snapshot.files.first)
+        XCTAssertEqual(staged.indexCode, "R")
+        let stagedDiff = try await f.repo.diff(for: staged, area: .staged)
+        XCTAssertTrue(stagedDiff.rawPatch.contains("rename from"))
+        XCTAssertEqual(try f.index(moved), before + "seven\n")
+    }
+
+    func testStagingContentAfterStagedMoveLeavesRecreatedOldNameUntracked() async throws {
+        let f = try ActionFixture()
+        try f.initial()
+        try f.git(["mv", "sample.txt", "new.txt"])
+        try f.write("new.txt", "approved\n")
+        try f.write("sample.txt", "unreviewed\n")
+        let state = try await f.repo.load()
+        let moved = try XCTUnwrap(state.files.first { $0.path == "new.txt" })
+        XCTAssertEqual(moved.originalPath, "sample.txt")
+        let diff = try await f.repo.diff(for: moved, area: .working)
+        XCTAssertTrue(diff.rawPatch.contains("+approved"))
+        XCTAssertFalse(diff.rawPatch.contains("unreviewed"))
+        try await f.repo.stage(moved, expectedFingerprint: state.fingerprint)
+        XCTAssertEqual(try f.index("new.txt"), "approved\n")
+        XCTAssertThrowsError(try f.index("sample.txt"))
+        XCTAssertEqual(try f.read("sample.txt"), "unreviewed\n")
+    }
+
+    func testHistoricalMoveShowsBothPathsAndUsesBothForPickingAndUndo() async throws {
+        let f = try ActionFixture()
+        try f.initial()
+        let base = try head(f)
+        try f.git(["switch", "-qc", "feature"])
+        try f.git(["mv", "sample.txt", "new.txt"])
+        try f.write("other.txt", "other\n")
+        try f.git(["add", "other.txt"]); try f.git(["commit", "-qm", "move"])
+        let tip = try head(f)
+        try f.git(["switch", "-q", "main"])
+        let detail = try await f.repo.commitDetail(tip)
+        let moved = try XCTUnwrap(detail.files.first { $0.path == "new.txt" })
+        XCTAssertEqual(moved.paths, ["sample.txt", "new.txt"])
+        let diff = try await f.repo.commitDiff(detail, file: moved)
+        XCTAssertTrue(diff.rawPatch.contains("rename from sample.txt"))
+        let compared = try await f.repo.compareDetail(base: base, target: tip)
+        XCTAssertEqual(compared.files, detail.files)
+        let fingerprint = try await f.repo.load().fingerprint
+        let plan = try await f.repo.previewPatch(.commits([tip], files: ["new.txt"]), expectedFingerprint: fingerprint)
+        XCTAssertNil(plan.blocker)
+        XCTAssertEqual(plan.files, [moved])
+        let undo = try await f.repo.applyPatch(plan)
+        XCTAssertThrowsError(try f.read("sample.txt")); XCTAssertThrowsError(try f.read("other.txt"))
+        XCTAssertEqual(try f.read("new.txt"), try f.index())
+        _ = try await f.repo.undo(undo)
+        XCTAssertEqual(try f.read("sample.txt"), try f.index())
+        XCTAssertThrowsError(try f.read("new.txt"))
+    }
+
+    func testCodeSearchMatchesLiteralAddedAndRemovedLinesIncludingEqualOccurrenceCounts() async throws {
+        let f = try ActionFixture()
+        let literal = "arg[0].get(a+b)?"
+        try f.initial("sample.txt", "add " + literal + "\n")
+        try f.write("sample.txt", "modify " + literal + "\n"); try f.git(["commit", "-qam", "change"])
+        let changed = try head(f)
+        try f.write("sample.txt", "gone\n"); try f.git(["commit", "-qam", "remove"])
+        try f.write("sample.txt", "arg0Xgetaaab\n"); try f.git(["commit", "-qam", literal])
+        let result = try await f.repo.history(search: literal, codeSearch: true)
+        XCTAssertEqual(result.map(\.subject), ["remove", "change", "Initial"])
+        let matches = try await f.repo.matchingCodeFiles(in: changed, search: literal)
+        XCTAssertEqual(matches, ["sample.txt"])
+        let messages = try await f.repo.history(search: literal)
+        XCTAssertEqual(messages.map(\.subject), [literal])
+    }
+
+    func testOrderedPickDetectsConflictBeforeWritingAndDoesNotTouchIndexOrUnrelatedChanges() async throws {
+        let f = try ActionFixture()
+        try f.initial()
+        try f.git(["switch", "-qc", "feature"])
+        try f.write("sample.txt", "first\n"); try f.git(["commit", "-qam", "first"])
+        let first = try head(f)
+        try f.write("sample.txt", "second\n"); try f.git(["commit", "-qam", "second"])
+        let second = try head(f)
+        try f.git(["switch", "-q", "main"])
+        try f.write("local.txt", "staged\n"); try f.git(["add", "local.txt"]); try f.write("local.txt", "working\n")
+        let before = try f.git(["diff", "--cached"])
+        let fingerprint = try await f.repo.load().fingerprint
+        let conflict = try await f.repo.previewPatch(.commits([second, first]), expectedFingerprint: fingerprint)
+        XCTAssertNotNil(conflict.blocker)
+        do { _ = try await f.repo.applyPatch(conflict); XCTFail("Applied conflict") } catch {}
+        XCTAssertEqual(try f.read("sample.txt"), try f.index())
+        let ordered = try await f.repo.previewPatch(.commits([first, second]), expectedFingerprint: fingerprint)
+        XCTAssertNil(ordered.blocker)
+        let undo = try await f.repo.applyPatch(ordered)
+        XCTAssertEqual(try f.read("sample.txt"), "second\n")
+        XCTAssertEqual(try f.read("local.txt"), "working\n")
+        XCTAssertEqual(try f.git(["diff", "--cached"]), before)
+        let blocked = try await f.repo.previewPatch(.commits([first]), expectedFingerprint: try await f.repo.load().fingerprint)
+        XCTAssertNotNil(blocked.blocker)
+        _ = try await f.repo.undo(undo)
+        XCTAssertEqual(try f.read("sample.txt"), try f.index())
+        XCTAssertEqual(try f.git(["diff", "--cached"]), before)
+    }
+
+    func testSelectedHunksRoundTripAndRejectStalePreviewWithoutTouchingIndex() async throws {
+        let f = try ActionFixture()
+        let text = (1...20).map { "line \($0)\n" }.joined()
+        try f.initial("sample.txt", text)
+        let later = text.replacingOccurrences(of: "line 19", with: "changed 19")
+        try f.write("sample.txt", later.replacingOccurrences(of: "line 2\n", with: "changed 2\n"))
+        try f.write("new [1].txt", "new\n")
+        let state = try await f.repo.load()
+        let export = try await f.repo.exportPatch(state.files, area: .working, expectedFingerprint: state.fingerprint)
+        let changes = export.parts.filter { $0.path == "sample.txt" }
+        XCTAssertEqual(changes.count, 2)
+        let names = export.parts.filter { $0.path != "sample.txt" }.map(\.id)
+        let last = try XCTUnwrap(changes.last)
+        let data = export.data(keeping: Set(names + [last.id]))
+        XCTAssertEqual(try f.git(["diff", "--cached"]), "")
+        _ = try await f.repo.discardFiles(state.files, expectedFingerprint: state.fingerprint)
+        var plan = try await f.repo.previewPatch(.imported(data), expectedFingerprint: try await f.repo.load().fingerprint)
+        XCTAssertNil(plan.blocker)
+        try f.write("sample.txt", "unrelated editor\n")
+        do { _ = try await f.repo.applyPatch(plan); XCTFail("stale") } catch {}
+        XCTAssertEqual(try f.read("sample.txt"), "unrelated editor\n")
+        try f.write("sample.txt", text)
+        plan = try await f.repo.previewPatch(.imported(data), expectedFingerprint: try await f.repo.load().fingerprint)
+        let step = try await f.repo.applyPatch(plan)
+        XCTAssertEqual(try f.read("sample.txt"), later)
+        XCTAssertEqual(try f.read("new [1].txt"), "new\n")
+        XCTAssertEqual(try f.git(["diff", "--cached"]), "")
+        _ = try await f.repo.undo(step)
+        XCTAssertEqual(try f.read("sample.txt"), text)
+        XCTAssertThrowsError(try f.read("new [1].txt"))
+    }
+
+    func testImportCannotEscapeProjectOrWriteThroughLinkedDirectory() async throws {
+        let f = try ActionFixture()
+        try f.initial()
+        try FileManager.default.createSymbolicLink(at: f.directory.appendingPathComponent("link"), withDestinationURL: f.home)
+        let state = try await f.repo.load()
+        for path in ["../escape", ".git/config", "link/escape"] {
+            let data = Data("diff --git a/\(path) b/\(path)\nnew file mode 100644\n--- /dev/null\n+++ b/\(path)\n@@ -0,0 +1 @@\n+unsafe\n".utf8)
+            do {
+                let plan = try await f.repo.previewPatch(.imported(data), expectedFingerprint: state.fingerprint)
+                XCTAssertNotNil(plan.blocker)
+                do { _ = try await f.repo.applyPatch(plan); XCTFail("applied unsafe patch") } catch {}
+            } catch {}
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: f.home.appendingPathComponent("escape").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: f.directory.deletingLastPathComponent().appendingPathComponent("escape").path))
+        XCTAssertEqual(try f.git(["diff", "--cached"]), "")
+    }
+
+    func testReflogRecoveryMakesAnIndependentBranchAndRefusesExistingNames() async throws {
+        let f = try ActionFixture()
+        try f.initial()
+        let original = try head(f)
+        try f.write("sample.txt", "lost\n"); try f.git(["commit", "-qam", "lost"])
+        let lost = try head(f)
+        try f.git(["reset", "--hard", original])
+        let rows = try await f.repo.recentRefChanges()
+        XCTAssertTrue(rows.contains { $0.commit == lost && $0.subject == "lost" })
+        let fingerprint = try await f.repo.load().fingerprint
+        try await f.repo.createBranch("codex/recovered", at: lost, expectedFingerprint: fingerprint)
+        do { try await f.repo.createBranch("codex/recovered", at: original, expectedFingerprint: fingerprint); XCTFail("overwrote branch") } catch {}
+        XCTAssertEqual(try f.git(["show", "codex/recovered:sample.txt"]), "lost\n")
+        XCTAssertEqual(try head(f), original)
+        XCTAssertEqual(try f.read("sample.txt"), try f.index())
     }
 }

@@ -79,7 +79,9 @@ extension FolmiModel {
         searchWorker?.cancel()
         let revision = UUID(); searchRevision = revision
         let paths = browserPaths, query = projectSearchQuery, sensitive = searchCaseSensitive
-        let documents = Dictionary(uniqueKeysWithValues: (editorWorkspace?.documents ?? []).filter { $0.preview == nil }.map { ($0.path, $0.text) })
+        let open = (editorWorkspace?.documents ?? []).filter { $0.preview == nil }
+        let documents = Dictionary(uniqueKeysWithValues: open.map { ($0.path, $0.text) })
+        let fingerprints = Dictionary(uniqueKeysWithValues: open.map { ($0.path, $0.fingerprint) })
         projectSearching = true
         projectSearchResult = nil
         let worker = Task.detached(priority: .userInitiated) {
@@ -89,8 +91,9 @@ extension FolmiModel {
         searchWorker = worker
         searchTask = Task { [weak self] in
             do {
-                let result = try await worker.value
+                var result = try await worker.value
                 guard let self, self.searchRevision == revision, self.repositoryURL == root else { return }
+                result.openFingerprints = fingerprints
                 self.projectSearchResult = result
                 self.projectSearching = false
             } catch {

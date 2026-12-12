@@ -139,12 +139,17 @@ public enum CommitGraph {
 /// A file changed by a commit, compared with its first parent.
 public struct CommitFileChange: Identifiable, Hashable, Sendable {
     public let path: String
-    /// A, M, D, T…
+    public let originalPath: String?
+    public var paths: [String] { originalPath.map { [$0, path] } ?? [path] }
+    public var displayPath: String { paths.joined(separator: " → ") }
+    /// A, M, D, T, R…
     public let status: String
     /// A path missing from the index needs a disk comparison even when it existed in the base commit.
     var untracked = false
     public var id: String { path }
-    public init(path: String, status: String) { self.path = path; self.status = status }
+    public init(path: String, status: String, originalPath: String? = nil) {
+        self.path = path; self.status = status; self.originalPath = originalPath
+    }
 }
 
 /// A commit's full message and changed files.

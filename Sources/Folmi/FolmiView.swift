@@ -159,7 +159,7 @@ struct FolmiView: View {
                 Divider()
                 ProjectSearchPanel(result: model.projectSearchResult, searching: model.projectSearching,
                                    query: $model.projectSearchQuery, caseSensitive: $model.searchCaseSensitive,
-                                   onSearch: model.performProjectSearch, onOpen: model.openSearchHit)
+                                   onSearch: model.performProjectSearch, onOpen: model.openSearchHit, model: model)
             }.frame(width: 840, height: 600).folmiSheetStyle()
         }
         .background(SheetOutsideClick(dismiss: model.dismissSheets))
